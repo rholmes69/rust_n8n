@@ -15,8 +15,8 @@ cron scheduler and a drag-and-drop browser editor.
 | Area | What you get |
 |---|---|
 | Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
-| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow, Error Trigger |
-| Actions | HTTP Request, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
+| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow, Error Trigger, Email (IMAP) |
+| Actions | HTTP Request, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
 | ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
 | Storage | Embedded SQLite (WAL) — nothing else to install |
@@ -115,6 +115,10 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | Merge | Two inputs. `append` or `combineByPosition`. |
 | Code (Rhai) | Runs a [Rhai](https://rhai.rs/book/) script once with `items` (array of maps); return an array. Sandboxed: no file/network access, operation & size limits, `print` output discarded. |
 | Wait | Sleep 0–3600 s. |
+| Send Email | SMTP (`smtp` credential: host, port, security `starttls`/`tls`/`none`, username, password, From). To/Cc/Bcc/Reply-To, subject, text or HTML body; expressions everywhere. Works with Microsoft 365 (`smtp.office365.com:587`), Gmail, internal relays. |
+| Email Trigger (IMAP) | Starts the workflow once per new email (`imap` credential). Polls every N seconds (≥ 30) while active, remembers the last processed message (UID/UIDVALIDITY) so nothing runs twice, optionally marks mail read. Item: `{from, fromName, to, cc, subject, date, text, attachments[{name,size}], messageId}`. A test run peeks at up to 5 unread emails without marking them. |
+| Microsoft Teams | Posts an Adaptive Card (title, message, facts, button) through a Teams *Workflows* / incoming webhook (`teamsWebhook` credential). |
+| Slack | Posts a message through an incoming webhook (`slackWebhook`) or a bot token + channel (`slackBot`). |
 | Switch | Routes each item by rules: every rule (name → value) becomes an output; first match wins unless *Send to every matching rule*; unmatched items go to *fallback*. |
 | Loop Over Items | Splits items into batches on its **loop** output; connect the end of the loop back into it. When all batches are processed, the collected results leave on **done**. |
 | Execute Workflow | Calls another workflow that starts with **When Called by Another Workflow**, once with all items or once per item, and returns its last node's output. Sub-runs are recorded as `subworkflow` executions; nesting is limited to 5 levels. |
@@ -187,7 +191,7 @@ validates the ID token's signature (JWKS), issuer, audience, expiry and nonce.
   before this feature stay open to everyone until an owner shares them. People without access get "not found".
 * **Credential sharing**: credentials belong to their creator; owners can share them as **user** (may reference
   them in workflows, never see the secret). A workflow can only start using a credential its editor may use.
-* **🛡 Contains PHI tag** (workflow panel): HTTP calls from a PHI-tagged workflow only go to hosts marked
+* **🛡 Contains PHI tag** (workflow panel): HTTP, email, Teams and Slack calls from a PHI-tagged workflow only go to hosts marked
   *approved for PHI* (e.g. covered by a BAA); the cloud Copilot refuses PHI workflows unless an admin confirms a
   BAA, and never sees their item values. Tag changes are audited.
 * **Outbound network** (Settings, admins): *Allow any host* or *Only hosts on this list* (`api.example.org`,
@@ -343,6 +347,7 @@ src/
   expr.rs       {{ expression }} resolver (fast path + sandboxed Rhai)
   scheduler.rs  cron triggers, retention/housekeeping
   metrics.rs    Prometheus counters for /metrics
+  messaging.rs  SMTP, IMAP, Teams and Slack
   outbound.rs   outbound allow-list / PHI host policy, syslog forwarding
   auth.rs       TOTP two-factor authentication and OpenID Connect single sign-on
   copilot.rs    AI Copilot: model loop (Ollama / OpenAI-compatible), workflow-editing tools, redaction
@@ -364,7 +369,7 @@ The editor builds the parameter form from the description automatically.
 
 ## Roadmap
 
-Ideas for next steps: more integrations (SMTP/email, Slack/Teams, SQL databases, SFTP, FHIR/HL7),
+Ideas for next steps: more integrations (SQL databases, SFTP, FHIR/HL7),
 SAML, API keys, queue mode with multiple workers.
 
 ## License

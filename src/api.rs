@@ -628,7 +628,21 @@ fn credential_type_list() -> Value {
         {"type": "httpBasicAuth", "displayName": "Basic Auth", "fields": [
             {"name": "user", "label": "User"}, {"name": "password", "label": "Password", "secret": true}]},
         {"type": "bearerToken", "displayName": "Bearer Token", "fields": [
-            {"name": "token", "label": "Token", "secret": true}]}
+            {"name": "token", "label": "Token", "secret": true}]},
+        {"type": "smtp", "displayName": "SMTP (send email)", "fields": [
+            {"name": "host", "label": "Server, e.g. smtp.office365.com"}, {"name": "port", "label": "Port (587 STARTTLS, 465 TLS)"},
+            {"name": "security", "label": "Security: starttls, tls or none"}, {"name": "username", "label": "Username"},
+            {"name": "password", "label": "Password / app password", "secret": true}, {"name": "from", "label": "From, e.g. n8r <n8r@example.org>"}]},
+        {"type": "imap", "displayName": "IMAP (read email)", "fields": [
+            {"name": "host", "label": "Server, e.g. outlook.office365.com"}, {"name": "port", "label": "Port (993)"},
+            {"name": "security", "label": "Security: tls or none"}, {"name": "username", "label": "Username"},
+            {"name": "password", "label": "Password / app password", "secret": true}]},
+        {"type": "teamsWebhook", "displayName": "Microsoft Teams webhook", "fields": [
+            {"name": "url", "label": "Workflows / incoming webhook URL", "secret": true}]},
+        {"type": "slackWebhook", "displayName": "Slack incoming webhook", "fields": [
+            {"name": "url", "label": "Webhook URL (https://hooks.slack.com/…)", "secret": true}]},
+        {"type": "slackBot", "displayName": "Slack bot token", "fields": [
+            {"name": "token", "label": "Bot token (xoxb-…)", "secret": true}]}
     ])
 }
 
@@ -868,14 +882,18 @@ async fn get_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
 
 /// Validation required before a workflow can be active.
 fn validate_activation(st: &AppState, wf: &Workflow) -> R<()> {
-    let triggers: Vec<_> = wf.nodes.iter().filter(|n| !n.disabled && (n.node_type == "webhook" || n.node_type == "schedule")).collect();
+    let triggers: Vec<_> = wf.nodes.iter().filter(|n| !n.disabled && matches!(n.node_type.as_str(), "webhook" | "schedule" | "emailTrigger")).collect();
     if triggers.is_empty() {
-        return Err(bad("an active workflow needs an enabled Webhook or Schedule trigger"));
+        return Err(bad("an active workflow needs an enabled Webhook, Schedule or Email trigger"));
     }
     let others = st.db.list_workflows()?;
     for n in triggers {
         let p = |k: &str| n.parameters.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if n.node_type == "schedule" {
+        if n.node_type == "emailTrigger" {
+            if p("credentialId").is_empty() {
+                return Err(bad(format!("'{}': choose an IMAP credential", n.name)));
+            }
+        } else if n.node_type == "schedule" {
             let expr = nodes::normalize_cron(&p("cron"));
             expr.parse::<cron::Schedule>().map_err(|e| bad(format!("'{}': invalid cron expression: {e}", n.name)))?;
         } else {

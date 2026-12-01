@@ -7,6 +7,7 @@ mod crypto;
 mod db;
 mod engine;
 mod expr;
+mod messaging;
 mod metrics;
 mod models;
 mod nodes;
@@ -95,6 +96,12 @@ impl AppState {
             }
             Err(e) => tracing::error!("audit write failed: {e}"),
         }
+    }
+
+    /// Like `load_credential`, without an audit entry (for frequent background polling).
+    pub fn load_credential_quiet(&self, id: &str) -> Result<(String, Value)> {
+        let (_, ctype, nonce, ct) = self.db.get_credential_raw(id)?.ok_or_else(|| anyhow!("credential not found"))?;
+        Ok((ctype, serde_json::from_slice(&self.vault.decrypt(id, &nonce, &ct)?)?))
     }
 
     /// Decrypt a stored credential. Returns (type, data).

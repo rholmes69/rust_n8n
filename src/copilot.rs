@@ -907,6 +907,10 @@ Rules:\n\
   items on with an `error` field instead of failing. To be alerted on failures, set_error_workflow to a workflow that \
   starts with an errorTrigger (its item has execution.error, execution.lastNode, workflow.name).\n\
 - Use {{{{ $vars.KEY }}}} for environment-specific values such as base URLs (list_variables); never for secrets.\n\
+- Messaging: sendEmail (smtp credential; to/cc/subject/body, format text|html), teams (teamsWebhook credential; title, \
+  text, facts list, buttonText/buttonUrl), slack (slackWebhook or slackBot credential; channel for bots, text), \
+  emailTrigger (imap credential) starts a workflow per new email ({{{{ $json.subject }}}}, from, text). Never put PHI in \
+  Teams/Slack messages unless the workflow is tagged PHI and the host is approved for it.\n\
 - Schedule cron has 6 fields: sec min hour day month weekday, e.g. \"0 0 8 * * Mon-Fri\".\n\
 - Your edits change the editor's draft; the user saves with Save. You can't save, activate or delete the workflow.\n\
 - To debug, read get_executions / get_execution{run}. Run results show item counts and field names{data}.\n\n\
