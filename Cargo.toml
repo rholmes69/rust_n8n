@@ -39,6 +39,14 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "0.26"
 mail-parser = "0.9"
 rustls-native-certs = "0.8"
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = "0.13"
+rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono", "rust_decimal", "winauth"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+mysql_async = { version = "0.36", default-features = false, features = ["minimal", "rustls-tls"] }
+russh = { version = "0.54", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "2"
 
 [dev-dependencies]
 

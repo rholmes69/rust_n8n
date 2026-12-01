@@ -16,7 +16,7 @@ cron scheduler and a drag-and-drop browser editor.
 |---|---|
 | Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
 | Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow, Error Trigger, Email (IMAP) |
-| Actions | HTTP Request, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
+| Actions | HTTP Request, SQL Database, SFTP, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
 | ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
 | Storage | Embedded SQLite (WAL) — nothing else to install |
@@ -119,6 +119,8 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | Email Trigger (IMAP) | Starts the workflow once per new email (`imap` credential). Polls every N seconds (≥ 30) while active, remembers the last processed message (UID/UIDVALIDITY) so nothing runs twice, optionally marks mail read. Item: `{from, fromName, to, cc, subject, date, text, attachments[{name,size}], messageId}`. A test run peeks at up to 5 unread emails without marking them. |
 | Microsoft Teams | Posts an Adaptive Card (title, message, facts, button) through a Teams *Workflows* / incoming webhook (`teamsWebhook` credential). |
 | Slack | Posts a message through an incoming webhook (`slackWebhook`) or a bot token + channel (`slackBot`). |
+| SQL Database | PostgreSQL, MySQL/MariaDB or Microsoft SQL Server (`postgres` / `mysql` / `mssql` credential). *select* returns rows as items (numbers, dates, JSON, decimals mapped sensibly); *execute* returns `rowsAffected` (and `lastInsertId` on MySQL). Values go in **Parameters** — `$1` (PostgreSQL), `?` (MySQL), `@P1` (SQL Server); the SQL text is never built from expressions, so item data can't inject SQL. SQL Server supports SQL logins, and Windows authentication (`DOMAIN\user`, or blank for the service account) when n8r runs on Windows. TLS on by default. |
+| SFTP | list (with `*.csv`-style filter), download (text or base64), upload, rename/move, delete, mkdir (`sftp` credential: password or private key). The server's **host key fingerprint must be pinned** in the credential — the first connection without one fails and shows the fingerprint to verify. Files up to 25 MB. Typical pickup flow: Schedule → SFTP list → Loop Over Items → SFTP download → … → SFTP rename into `done/`. |
 | Switch | Routes each item by rules: every rule (name → value) becomes an output; first match wins unless *Send to every matching rule*; unmatched items go to *fallback*. |
 | Loop Over Items | Splits items into batches on its **loop** output; connect the end of the loop back into it. When all batches are processed, the collected results leave on **done**. |
 | Execute Workflow | Calls another workflow that starts with **When Called by Another Workflow**, once with all items or once per item, and returns its last node's output. Sub-runs are recorded as `subworkflow` executions; nesting is limited to 5 levels. |
@@ -348,6 +350,7 @@ src/
   scheduler.rs  cron triggers, retention/housekeeping
   metrics.rs    Prometheus counters for /metrics
   messaging.rs  SMTP, IMAP, Teams and Slack
+  data.rs       SQL databases (PostgreSQL, MySQL, SQL Server) and SFTP
   outbound.rs   outbound allow-list / PHI host policy, syslog forwarding
   auth.rs       TOTP two-factor authentication and OpenID Connect single sign-on
   copilot.rs    AI Copilot: model loop (Ollama / OpenAI-compatible), workflow-editing tools, redaction
@@ -369,7 +372,7 @@ The editor builds the parameter form from the description automatically.
 
 ## Roadmap
 
-Ideas for next steps: more integrations (SQL databases, SFTP, FHIR/HL7),
+Ideas for next steps: more integrations (FHIR/HL7),
 SAML, API keys, queue mode with multiple workers.
 
 ## License

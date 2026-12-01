@@ -911,6 +911,10 @@ Rules:\n\
   text, facts list, buttonText/buttonUrl), slack (slackWebhook or slackBot credential; channel for bots, text), \
   emailTrigger (imap credential) starts a workflow per new email ({{{{ $json.subject }}}}, from, text). Never put PHI in \
   Teams/Slack messages unless the workflow is tagged PHI and the host is approved for it.\n\
+- Data: sql (postgres/mysql/mssql credential; operation select|execute; query with placeholders $1 / ? / @P1 and \
+  values in the `params` list — never build SQL text from expressions), sftp (operation list|download|upload|rename|\
+  delete|mkdir, path, pattern like *.csv). To process new files on a schedule: schedule → sftp list → loop → sftp \
+  download → … → sftp rename into a done/ folder.\n\
 - Schedule cron has 6 fields: sec min hour day month weekday, e.g. \"0 0 8 * * Mon-Fri\".\n\
 - Your edits change the editor's draft; the user saves with Save. You can't save, activate or delete the workflow.\n\
 - To debug, read get_executions / get_execution{run}. Run results show item counts and field names{data}.\n\n\

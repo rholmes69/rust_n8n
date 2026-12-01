@@ -5,6 +5,7 @@ mod auth;
 mod copilot;
 mod crypto;
 mod db;
+mod data;
 mod engine;
 mod expr;
 mod messaging;
