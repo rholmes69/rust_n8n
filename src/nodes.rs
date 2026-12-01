@@ -103,10 +103,11 @@ pub fn descriptions() -> &'static Vec<Value> {
             }),
             json!({
                 "type": "wait", "displayName": "Wait", "group": "action", "color": "#804050",
-                "description": "Pauses execution for a number of seconds (max 3600).",
+                "description": "Pauses for a number of seconds, or until a time. In production runs, waits over a minute are saved to the queue and survive restarts (days are fine).",
                 "inputs": 1, "outputs": ["main"],
                 "parameters": [
-                    {"name": "seconds", "label": "Seconds", "kind": "number", "default": 1}
+                    {"name": "seconds", "label": "Seconds", "kind": "number", "default": 1},
+                    {"name": "until", "label": "…or until (RFC 3339 time, overrides seconds)", "kind": "string", "default": "", "placeholder": "{{ $json.appointmentTime }}"}
                 ]
             }),
             json!({
@@ -359,7 +360,26 @@ pub struct NodeCtx<'a> {
     pub depth: usize,
     /// `$vars` for expressions.
     pub vars: &'a Map<String, Value>,
+    /// Long waits may pause the execution (it continues from the job queue later).
+    pub persist_waits: bool,
 }
+
+/// Raised by the Wait node to ask the engine to pause until `until` (RFC 3339).
+#[derive(Debug)]
+pub struct WaitRequest {
+    pub until: String,
+}
+
+impl std::fmt::Display for WaitRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "waiting until {}", self.until)
+    }
+}
+
+impl std::error::Error for WaitRequest {}
+
+/// Waits at least this long are persisted instead of held in memory.
+pub const PERSIST_WAIT_SECS: f64 = 65.0;
 
 impl<'a> NodeCtx<'a> {
     /// Raw (unresolved) parameter, falling back to the declared default.
@@ -490,7 +510,20 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
         "noOp" => Ok(vec![input]),
         "wait" => {
             let first = input.first().cloned().unwrap_or(json!({}));
-            let secs = ctx.param_f64("seconds", &first, 0)?.clamp(0.0, 3600.0);
+            let until = ctx.param_str("until", &first, 0)?;
+            let secs = if !until.trim().is_empty() {
+                let t = chrono::DateTime::parse_from_rfc3339(until.trim()).map_err(|e| anyhow!("'until' must be an RFC 3339 time like 2026-12-01T17:00:00-06:00: {e}"))?;
+                (t.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_milliseconds().max(0) as f64 / 1000.0
+            } else {
+                ctx.param_f64("seconds", &first, 0)?.max(0.0)
+            };
+            if secs >= PERSIST_WAIT_SECS && ctx.persist_waits {
+                let at = chrono::Utc::now() + chrono::Duration::milliseconds((secs * 1000.0) as i64);
+                return Err(anyhow::Error::new(WaitRequest { until: at.to_rfc3339() }));
+            }
+            if secs > 3600.0 {
+                bail!("waits over an hour need a production run (webhook, schedule…) so they can be saved; test runs wait at most 1 hour");
+            }
             tokio::time::sleep(Duration::from_secs_f64(secs)).await;
             Ok(vec![input])
         }
@@ -688,6 +721,8 @@ async fn exec_subworkflow(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
             trigger_items: Some(b),
             depth: ctx.depth + 1,
             pins: Default::default(),
+            resume: None,
+            persist_waits: false,
         };
         let res = crate::engine::run_nested(ctx.state, req, &actor).await;
         if res.status != "success" {

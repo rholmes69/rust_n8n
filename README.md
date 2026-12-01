@@ -6,7 +6,7 @@ cron scheduler and a drag-and-drop browser editor.
 
 > **Status:** working MVP. It covers n8n's core loop (build visually → run manually → activate on
 > webhook/schedule → inspect executions) with a small, solid set of nodes. It is not feature-parity
-> with n8n (no 400+ integrations, no JavaScript Code node, no queue mode). See [Roadmap](#roadmap).
+> with n8n (no 400+ integrations, no JavaScript Code node). See [Roadmap](#roadmap).
 
 ---
 
@@ -74,7 +74,9 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_SESSION_HOURS` | `8` | Session lifetime |
 | `N8R_SAVE_EXECUTION_DATA` | `all` | `all`, `errors` (only failed runs) or `none` (metadata only) |
 | `N8R_EXECUTION_RETENTION_DAYS` | `30` | Hourly pruning of older executions (`0` = keep forever) |
-| `N8R_MAX_CONCURRENT` | `10` | Max simultaneous executions |
+| `N8R_MAX_CONCURRENT` | `10` | Max simultaneous executions (per process) |
+| `N8R_MODE` | `main` | `main`, `web` or `worker` — see *Queue mode* |
+| `N8R_WEBHOOK_TIMEOUT` | `120` | Seconds a *last node* webhook waits for its result |
 | `N8R_SECURE_COOKIE` | `false` | Set `true` when served over HTTPS |
 | `N8R_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for client IPs in the audit log |
 | `N8R_OLLAMA_URL` | `http://127.0.0.1:11434` | Default Ollama URL for the Copilot |
@@ -114,7 +116,7 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | If | `equals, notEquals, contains, notContains, startsWith, endsWith, gt, gte, lt, lte, isEmpty, isNotEmpty, regex, isTrue, isFalse`. Outputs **true** / **false**. |
 | Merge | Two inputs. `append` or `combineByPosition`. |
 | Code (Rhai) | Runs a [Rhai](https://rhai.rs/book/) script once with `items` (array of maps); return an array. Sandboxed: no file/network access, operation & size limits, `print` output discarded. |
-| Wait | Sleep 0–3600 s. |
+| Wait | Pause for N seconds or *until* a time. In production runs, waits over a minute are saved to the queue and survive restarts (hours or days are fine). |
 | Send Email | SMTP (`smtp` credential: host, port, security `starttls`/`tls`/`none`, username, password, From). To/Cc/Bcc/Reply-To, subject, text or HTML body; expressions everywhere. Works with Microsoft 365 (`smtp.office365.com:587`), Gmail, internal relays. |
 | Email Trigger (IMAP) | Starts the workflow once per new email (`imap` credential). Polls every N seconds (≥ 30) while active, remembers the last processed message (UID/UIDVALIDITY) so nothing runs twice, optionally marks mail read. Item: `{from, fromName, to, cc, subject, date, text, attachments[{name,size}], messageId}`. A test run peeks at up to 5 unread emails without marking them. |
 | Microsoft Teams | Posts an Adaptive Card (title, message, facts, button) through a Teams *Workflows* / incoming webhook (`teamsWebhook` credential). |
@@ -208,6 +210,28 @@ validates the ID token's signature (JWKS), issuer, audience, expiry and nonce.
   deleting rows breaks the chain (the database also refuses UPDATE/DELETE). Settings → *Verify integrity*;
   *Export CSV/JSON* by date range (exports are audited). `N8R_SYSLOG_ADDR=udp://siem:514` (or `tcp://…`) streams
   every entry as RFC 5424 to your SIEM. Existing logs are hashed on first start of this version.
+
+### Queue mode, workers and long waits
+
+Production executions (schedules, emails, webhooks, HL7 messages) go through a **durable job queue** in the
+database instead of running in memory, so a restart doesn't lose them. Test runs from the editor still run
+directly.
+
+| `N8R_MODE` | What the process does |
+|---|---|
+| `main` *(default)* | Web UI/API, triggers **and** runs jobs — a single process, like before |
+| `web` | Web UI/API and triggers only; jobs are run by worker processes |
+| `worker` | Runs jobs only (no web server). Start as many as you like **on the same machine, sharing the same `N8R_DATA_DIR`** (SQLite) |
+
+* **Wait** node: in production runs, waits over a minute are **saved** and the execution continues when due —
+  even after a restart and on any worker (wait for hours or days, or *until* a time such as
+  `{{ $json.appointmentTime }}`). The execution shows as *waiting* meanwhile. Test runs wait at most an hour.
+* Webhooks with *Respond: last node* wait for the result (up to `N8R_WEBHOOK_TIMEOUT`, default 120 s), then
+  answer `202` with the execution id; *Respond immediately* answers once the job is safely queued.
+* If a worker dies mid-execution, its jobs are marked failed (never re-run automatically — they may already
+  have had side effects). The Dashboard shows the queue and the worker processes; `/metrics` exposes
+  `n8r_jobs_queued`, `n8r_jobs_waiting`, `n8r_workers`.
+* Queued payloads and paused execution state are encrypted at rest like execution data.
 
 ### ✨ AI Copilot
 
@@ -355,6 +379,7 @@ src/
   scheduler.rs  cron triggers, retention/housekeeping
   metrics.rs    Prometheus counters for /metrics
   messaging.rs  SMTP, IMAP, Teams and Slack
+  jobs.rs       durable job queue, workers, resumable waits
   healthcare.rs FHIR client (SMART backend auth), HL7 v2, MLLP
   directory.rs  Microsoft Graph (Entra ID) and Active Directory (LDAP)
   data.rs       SQL databases (PostgreSQL, MySQL, SQL Server) and SFTP
@@ -380,7 +405,7 @@ The editor builds the parameter form from the description automatically.
 ## Roadmap
 
 Ideas for next steps: more integrations (Epic-specific APIs, DICOM, X12 EDI),
-SAML, API keys, queue mode with multiple workers.
+SAML, API keys, PostgreSQL storage for multi-server workers.
 
 ## License
 

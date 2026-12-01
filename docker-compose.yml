@@ -20,5 +20,23 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # Optional: extra worker processes sharing the same data volume. Set N8R_MODE=web
+  # on the n8r service above when you run workers, or keep "main" to let it work too.
+  # n8r-worker:
+  #   image: n8r:latest
+  #   restart: unless-stopped
+  #   env_file: .env
+  #   environment:
+  #     N8R_MODE: worker
+  #     TZ: America/Chicago
+  #   volumes:
+  #     - n8r_data:/data
+  #   read_only: true
+  #   tmpfs: [/tmp]
+  #   cap_drop: [ALL]
+  #   security_opt: [no-new-privileges:true]
+  #   deploy:
+  #     replicas: 2
+
 volumes:
   n8r_data:

@@ -1067,7 +1067,7 @@ async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
     wf.id = saved.id;
     wf.validate().map_err(bad)?;
     let pins = engine::load_pins(&st, &wf.id);
-    let run = RunRequest { workflow: wf, mode: "manual".into(), start_node: req.start_node, trigger_items: None, depth: 0, pins };
+    let run = RunRequest { workflow: wf, mode: "manual".into(), start_node: req.start_node, trigger_items: None, depth: 0, pins, resume: None, persist_waits: false };
     let actor = format!("{} ({})", auth.user.email, auth.ip.unwrap_or_default());
     let res = engine::run_and_record(&st, run, &actor).await;
     Ok(Json(json!(res)))
@@ -1138,6 +1138,7 @@ async fn stats(State(st): State<S>, _auth: AuthUser, Query(q): Query<StatsQuery>
     }
     upcoming.truncate(10);
     v["upcoming"] = json!(upcoming);
+    v["queue"] = st.db.queue_stats().unwrap_or(Value::Null);
     Ok(Json(v))
 }
 
@@ -1152,11 +1153,15 @@ async fn metrics(State(st): State<S>, headers: HeaderMap) -> Response {
     }
     let wfs = st.db.list_workflows().unwrap_or_default();
     let running = st.db.count_running().unwrap_or(0);
+    let q = st.db.queue_stats().unwrap_or(Value::Null);
     let body = st.metrics.render(&[
         ("n8r_workflows_total", "Saved workflows.", wfs.len() as f64),
         ("n8r_workflows_active", "Active workflows.", wfs.iter().filter(|w| w.active).count() as f64),
         ("n8r_executions_running", "Executions in progress.", running as f64),
         ("n8r_execution_slots_free", "Free execution slots (N8R_MAX_CONCURRENT).", st.exec_limit.available_permits() as f64),
+        ("n8r_jobs_queued", "Jobs waiting for a worker.", q["queued"].as_f64().unwrap_or(0.0)),
+        ("n8r_jobs_waiting", "Executions paused at a Wait node.", q["waiting"].as_f64().unwrap_or(0.0)),
+        ("n8r_workers", "Worker processes seen in the last minute.", q["workers"].as_array().map(|a| a.len()).unwrap_or(0) as f64),
     ]);
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
@@ -1515,21 +1520,28 @@ async fn webhook(
     let item = json!({ "headers": hdrs, "query": query, "body": body_json, "method": method.as_str(), "path": path });
 
     let actor = format!("webhook ({})", ip.unwrap_or_default());
-    let req = RunRequest { workflow: wf, mode: "webhook".into(), start_node: Some(node.id.clone()), trigger_items: Some(vec![item]), depth: 0, pins: Default::default() };
     let respond = node.parameters.get("responseMode").and_then(|v| v.as_str()).unwrap_or("lastNode");
+    let items = vec![item];
     if respond == "onReceived" {
-        let st2 = st.clone();
-        tokio::spawn(async move {
-            engine::run_and_record(&st2, req, &actor).await;
-        });
-        return (StatusCode::OK, Json(json!({"message": "Workflow started"}))).into_response();
+        // durable: the job is on the queue before we answer
+        return match crate::jobs::enqueue(&st, &wf, "webhook", Some(&node.id), Some(&items), &actor) {
+            Ok(job) => (StatusCode::OK, Json(json!({"message": "Workflow started", "jobId": job}))).into_response(),
+            Err(e) => ApiError::from(e).into_response(),
+        };
     }
-    let res = engine::run_and_record(&st, req, &actor).await;
-    if res.status != "success" {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "workflow execution failed", "executionId": res.execution_id}))).into_response();
+    let res = match crate::jobs::submit_and_wait(&st, &wf, "webhook", Some(&node.id), Some(&items), &actor, st.config.webhook_timeout).await {
+        Ok(r) => r,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    match res.status.as_str() {
+        "success" => {
+            let out = if res.last_output.len() == 1 { res.last_output[0].clone() } else { json!(res.last_output) };
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        "waiting" => (StatusCode::ACCEPTED, Json(json!({"message": "Workflow is waiting and will continue later", "executionId": res.execution_id}))).into_response(),
+        "queued" | "running" => (StatusCode::ACCEPTED, Json(json!({"message": "Workflow is still running", "executionId": res.execution_id}))).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "workflow execution failed", "executionId": res.execution_id}))).into_response(),
     }
-    let out = if res.last_output.len() == 1 { res.last_output[0].clone() } else { json!(res.last_output) };
-    (StatusCode::OK, Json(out)).into_response()
 }
 
 fn url_decode(s: &str) -> String {

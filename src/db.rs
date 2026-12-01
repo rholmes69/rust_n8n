@@ -77,6 +77,35 @@ CREATE TABLE IF NOT EXISTS audit_log (
     ip TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    workflow TEXT NOT NULL,          -- definition at enqueue time
+    mode TEXT NOT NULL,
+    start_node TEXT,
+    payload TEXT,                    -- sealed trigger items
+    snapshot TEXT,                   -- sealed engine state while waiting
+    result TEXT,                     -- sealed {status, error, lastOutput}
+    actor TEXT NOT NULL,
+    status TEXT NOT NULL,            -- queued | running | waiting | done | failed
+    attempts INTEGER NOT NULL DEFAULT 0,
+    run_after TEXT NOT NULL,
+    locked_by TEXT,
+    locked_until TEXT,
+    execution_id TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_ready ON jobs(status, run_after);
+CREATE TABLE IF NOT EXISTS workers (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    running INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS workflow_shares (
     workflow_id TEXT NOT NULL,
     user_id TEXT NOT NULL, -- a user id, or '*' for everyone
@@ -653,12 +682,133 @@ impl Db {
         Ok(())
     }
 
-    /// Executions left in 'running' state by a crash/restart.
+    /// Executions left in 'running' state by a crash/restart — except ones a live
+    /// worker process still holds a lease on.
     pub fn mark_orphaned_executions(&self) -> Result<usize> {
         Ok(self.c().execute(
-            "UPDATE executions SET status='error', error='server restarted during execution', finished_at=?1 WHERE status='running'",
+            "UPDATE executions SET status='error', error='server restarted during execution', finished_at=?1
+             WHERE status='running' AND id NOT IN (SELECT execution_id FROM jobs WHERE status='running' AND locked_until > ?1 AND execution_id IS NOT NULL)",
             [now()],
         )?)
+    }
+
+    pub fn set_execution_status(&self, id: &str, status: &str) -> Result<()> {
+        self.c().execute("UPDATE executions SET status=?2 WHERE id=?1", params![id, status])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ job queue
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_job(&self, id: &str, wf_id: &str, workflow: &str, mode: &str, start_node: Option<&str>, payload: Option<&str>, actor: &str, run_after: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO jobs (id,workflow_id,workflow,mode,start_node,payload,actor,status,run_after,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9)",
+            params![id, wf_id, workflow, mode, start_node, payload, actor, run_after, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically claims the next ready job (queued, or waiting and due). Safe across processes.
+    pub fn claim_job(&self, worker: &str, lease_secs: i64) -> Result<Option<Value>> {
+        let ts = now();
+        let until = (chrono::Utc::now() + chrono::Duration::seconds(lease_secs)).to_rfc3339();
+        Ok(self
+            .c()
+            .query_row(
+                "UPDATE jobs SET status='running', locked_by=?1, locked_until=?2, attempts=attempts+1
+                 WHERE id = (SELECT id FROM jobs WHERE status IN ('queued','waiting') AND run_after <= ?3 ORDER BY run_after LIMIT 1)
+                 RETURNING id, workflow_id, workflow, mode, start_node, payload, snapshot, actor, execution_id",
+                params![worker, until, ts],
+                |r| {
+                    Ok(json!({ "id": r.get::<_, String>(0)?, "workflowId": r.get::<_, String>(1)?, "workflow": r.get::<_, String>(2)?,
+                               "mode": r.get::<_, String>(3)?, "startNode": r.get::<_, Option<String>>(4)?, "payload": r.get::<_, Option<String>>(5)?,
+                               "snapshot": r.get::<_, Option<String>>(6)?, "actor": r.get::<_, String>(7)?, "executionId": r.get::<_, Option<String>>(8)? }))
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn renew_job(&self, id: &str, lease_secs: i64) -> Result<()> {
+        let until = (chrono::Utc::now() + chrono::Duration::seconds(lease_secs)).to_rfc3339();
+        self.c().execute("UPDATE jobs SET locked_until=?2 WHERE id=?1 AND status='running'", params![id, until])?;
+        Ok(())
+    }
+
+    pub fn set_job_execution(&self, id: &str, execution_id: &str) -> Result<()> {
+        self.c().execute("UPDATE jobs SET execution_id=?2 WHERE id=?1", params![id, execution_id])?;
+        Ok(())
+    }
+
+    pub fn pause_job(&self, id: &str, run_after: &str, snapshot: &str) -> Result<()> {
+        self.c().execute(
+            "UPDATE jobs SET status='waiting', run_after=?2, snapshot=?3, locked_by=NULL, locked_until=NULL, attempts=0 WHERE id=?1",
+            params![id, run_after, snapshot],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_job(&self, id: &str, status: &str, result: Option<&str>) -> Result<()> {
+        self.c().execute(
+            "UPDATE jobs SET status=?2, result=?3, snapshot=NULL, payload=NULL, locked_by=NULL, locked_until=NULL, finished_at=?4 WHERE id=?1",
+            params![id, status, result, now()],
+        )?;
+        Ok(())
+    }
+
+    /// (status, sealed result, execution id)
+    pub fn job_state(&self, id: &str) -> Result<Option<(String, Option<String>, Option<String>)>> {
+        Ok(self.c().query_row("SELECT status, result, execution_id FROM jobs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+    }
+
+    /// Jobs whose worker vanished (lease expired): mark failed, never re-run
+    /// automatically (side effects may already have happened). Returns execution ids.
+    pub fn reap_stale_jobs(&self) -> Result<Vec<String>> {
+        let ts = now();
+        let c = self.c();
+        let mut st = c.prepare("SELECT id, execution_id FROM jobs WHERE status='running' AND locked_until < ?1")?;
+        let rows = st.query_map([&ts], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(st);
+        let mut execs = vec![];
+        for (id, exec) in rows {
+            c.execute("UPDATE jobs SET status='failed', finished_at=?2, locked_by=NULL, snapshot=NULL, payload=NULL WHERE id=?1", params![id, ts])?;
+            if let Some(e) = exec {
+                c.execute(
+                    "UPDATE executions SET status='error', error='the worker running this execution stopped', finished_at=?2 WHERE id=?1 AND status IN ('running','waiting')",
+                    params![e, ts],
+                )?;
+                execs.push(e);
+            }
+        }
+        // finished jobs aren't needed for long
+        let old = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        c.execute("DELETE FROM jobs WHERE status IN ('done','failed') AND finished_at < ?1", [old])?;
+        Ok(execs)
+    }
+
+    pub fn queue_stats(&self) -> Result<Value> {
+        let c = self.c();
+        let count = |status: &str| -> rusqlite::Result<i64> { c.query_row("SELECT COUNT(*) FROM jobs WHERE status=?1", [status], |r| r.get(0)) };
+        let next_wait: Option<String> = c.query_row("SELECT MIN(run_after) FROM jobs WHERE status='waiting'", [], |r| r.get(0))?;
+        let since = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+        let mut st = c.prepare("SELECT id, host, pid, mode, started_at, last_seen, running FROM workers WHERE last_seen >= ?1 ORDER BY started_at")?;
+        let workers = st
+            .query_map([since], |r| {
+                Ok(json!({ "id": r.get::<_, String>(0)?, "host": r.get::<_, String>(1)?, "pid": r.get::<_, i64>(2)?, "mode": r.get::<_, String>(3)?,
+                           "startedAt": r.get::<_, String>(4)?, "lastSeen": r.get::<_, String>(5)?, "running": r.get::<_, i64>(6)? }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({ "queued": count("queued")?, "running": count("running")?, "waiting": count("waiting")?, "nextResume": next_wait, "workers": workers }))
+    }
+
+    pub fn heartbeat(&self, id: &str, host: &str, pid: u32, mode: &str, started: &str, running: i64) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO workers (id,host,pid,mode,started_at,last_seen,running) VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen, running=excluded.running",
+            params![id, host, pid, mode, started, now(), running],
+        )?;
+        let old = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        self.c().execute("DELETE FROM workers WHERE last_seen < ?1", [old])?;
+        Ok(())
     }
 
     // ------------------------------------------------------------ credentials
