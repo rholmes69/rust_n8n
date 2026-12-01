@@ -15,7 +15,7 @@ cron scheduler and a drag-and-drop browser editor.
 | Area | What you get |
 |---|---|
 | Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
-| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow |
+| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow, Error Trigger |
 | Actions | HTTP Request, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
 | ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
@@ -79,6 +79,7 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for client IPs in the audit log |
 | `N8R_OLLAMA_URL` | `http://127.0.0.1:11434` | Default Ollama URL for the Copilot |
 | `N8R_COPILOT_API_KEY` / `OPENROUTER_API_KEY` | — | Copilot cloud API key (overrides the stored one) |
+| `N8R_VAR_<KEY>` | — | Sets/overrides the variable `$vars.<KEY>` |
 | `RUST_LOG` | `info` | Log level |
 
 ---
@@ -116,6 +117,22 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | No Operation | Pass-through. |
 
 Any node can be **disabled** (it passes its input through).
+
+### Reliability: retries, error handling, pinned data, variables
+
+* **Node settings** (bottom of each node's panel): *Retry on fail* with max tries (1–10) and a wait between
+  tries; *On error* → **Stop the workflow** (default) or **Continue**, which passes the input items on with an
+  `error` field so the next nodes can deal with it; free-text notes. ↻ on the canvas marks retrying nodes.
+* **Error workflows**: build a workflow that starts with an **Error Trigger** (e.g. post to Teams / send an
+  email) and pick it under *Error workflow* in another workflow's panel (click empty canvas). When that workflow
+  fails on a webhook, schedule or sub-workflow call, the error workflow receives
+  `{execution: {id, error, lastNode, mode}, workflow: {id, name}}`. Test runs never trigger it.
+* **Pinned data**: after a run, **📌 Pin output** freezes a node's output; test runs (Execute / Copilot) reuse it
+  instead of running the node — handy for slow or costly APIs, or a sample webhook payload. Edit or unpin it
+  any time. Production runs ignore pins. Pinned data is encrypted at rest like execution data.
+* **Variables** (`$vars`): the Variables page holds instance-wide values such as base URLs —
+  `{{ $vars.API_BASE }}/patients`. A server environment variable `N8R_VAR_<KEY>` overrides the stored value, so
+  the same workflow works unchanged on test and production servers. Don't store secrets here (use Credentials).
 
 ### ✨ AI Copilot
 
@@ -163,7 +180,7 @@ Any parameter value can contain `{{ … }}`:
 {{ $node["HTTP Request"].all }}         all items output by another node
 {{ $json.qty * $json.price }}           arithmetic (Rhai)
 {{ "Dear " + $json.name }}              string building
-{{ $now }}  {{ $today }}  {{ $itemIndex }}  {{ $execution.id }}  {{ $workflow.name }}
+{{ $now }}  {{ $today }}  {{ $itemIndex }}  {{ $execution.id }}  {{ $workflow.name }}  {{ $vars.API_BASE }}
 ```
 
 A parameter that is *only* one expression keeps its JSON type (number, object, …); mixed text is
@@ -281,7 +298,6 @@ The editor builds the parameter form from the description automatically.
 ## Roadmap
 
 Ideas for next steps: more integrations (SMTP/email, Slack/Teams, SQL databases, SFTP, FHIR/HL7),
-error workflows, retry-on-fail, pinned test data,
 workflow versioning, SSO (OIDC/SAML), API keys, queue mode with multiple workers.
 
 ## License

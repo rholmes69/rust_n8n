@@ -121,3 +121,8 @@ svg.edges text { font-size: 11px; fill: var(--muted); }
 .cp-head .badge, .cp-head button { white-space: nowrap; }
 .cp-head .help { white-space: nowrap; }
 .cp-head { flex-wrap: wrap; }
+.pin-badge { position: absolute; left: 6px; top: -18px; font-size: 12px; }
+.retry-badge { position: absolute; left: 26px; top: -18px; font-size: 12px; color: var(--muted); }
+.notice { font-size: 12px; background: #fef3c7; color: #92400e; padding: 6px 8px; border-radius: 6px; margin: 6px 0; }
+details.node-settings { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 8px; }
+details.node-settings summary { cursor: pointer; font-weight: 600; }

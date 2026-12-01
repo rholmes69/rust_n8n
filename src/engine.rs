@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::models::{Items, Workflow};
 use crate::nodes::{self, NodeCtx};
@@ -22,6 +23,9 @@ pub struct NodeRun {
     pub duration_ms: u128,
     pub outputs: Vec<Items>,
     pub error: Option<String>,
+    /// e.g. "pinned data", "succeeded on try 2", "failed — continued".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +48,47 @@ pub struct RunRequest {
     pub trigger_items: Option<Items>,
     /// Sub-workflow nesting depth (0 for top-level runs).
     pub depth: usize,
+    /// Pinned outputs by node id (used by manual/copilot runs only).
+    pub pins: HashMap<String, Items>,
+}
+
+/// Runs that use pinned data and never trigger error workflows.
+pub fn is_test_mode(mode: &str) -> bool {
+    matches!(mode, "manual" | "copilot")
+}
+
+pub fn pin_aad(wf_id: &str, node_id: &str) -> String {
+    format!("pin:{wf_id}:{node_id}")
+}
+
+/// Pinned outputs of a workflow, decrypted. Pins can hold PHI, so they're sealed at rest.
+pub fn load_pins(state: &AppState, wf_id: &str) -> HashMap<String, Items> {
+    let mut m = HashMap::new();
+    for (node_id, sealed) in state.db.list_pins(wf_id).unwrap_or_default() {
+        match state.vault.open(&pin_aad(wf_id, &node_id), &sealed).ok().and_then(|j| serde_json::from_str::<Items>(&j).ok()) {
+            Some(items) => {
+                m.insert(node_id, items);
+            }
+            None => tracing::warn!("pinned data for node {node_id} of workflow {wf_id} could not be decrypted"),
+        }
+    }
+    m
+}
+
+/// `$vars`: stored variables, overridden by N8R_VAR_<KEY> environment variables.
+pub fn load_vars(state: &AppState) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    for (k, v, _, _) in state.db.list_variables().unwrap_or_default() {
+        m.insert(k, Value::String(v));
+    }
+    for (k, v) in std::env::vars() {
+        if let Some(key) = k.strip_prefix("N8R_VAR_") {
+            if !key.is_empty() {
+                m.insert(key.to_string(), Value::String(v));
+            }
+        }
+    }
+    m
 }
 
 /// Pick the node an execution starts from.
@@ -67,6 +112,8 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
     let mut last_output: Items = vec![];
     let mut error: Option<String> = None;
     let node_state = std::sync::Mutex::new(HashMap::new());
+    let vars = load_vars(state);
+    let use_pins = is_test_mode(&req.mode);
 
     let start = match pick_start(wf, req.start_node.as_deref()) {
         Ok(s) => s,
@@ -116,14 +163,62 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
         let t0 = Instant::now();
         let node_started = chrono::Utc::now().to_rfc3339();
 
-        let result = if node.disabled {
-            let n_out = nodes::node_outputs(node).len().max(1);
+        let n_out = nodes::node_outputs(node).len().max(1);
+        let mut notice: Option<String> = None;
+        let result = if let Some(pin) = req.pins.get(&node.id).filter(|_| use_pins) {
+            let mut outs = vec![vec![]; n_out];
+            outs[0] = pin.clone();
+            notice = Some("pinned data".into());
+            Ok(outs)
+        } else if node.disabled {
             let mut outs = vec![vec![]; n_out];
             outs[0] = inputs.into_iter().next().unwrap_or_default();
             Ok(outs)
         } else {
-            let ctx = NodeCtx { node, workflow: wf, execution_id: &execution_id, node_outputs: &node_outputs, state, node_state: &node_state, depth: req.depth };
-            nodes::execute(&ctx, inputs).await
+            let ctx = NodeCtx { node, workflow: wf, execution_id: &execution_id, node_outputs: &node_outputs, state, node_state: &node_state, depth: req.depth, vars: &vars };
+            let tries = node.settings.tries();
+            let mut attempt = 0;
+            let first_input: Items = inputs.first().cloned().unwrap_or_default();
+            let r = loop {
+                attempt += 1;
+                match nodes::execute(&ctx, inputs.clone()).await {
+                    Ok(o) => {
+                        if attempt > 1 {
+                            notice = Some(format!("succeeded on try {attempt} of {tries}"));
+                        }
+                        break Ok(o);
+                    }
+                    Err(e) if attempt < tries => {
+                        tracing::debug!("node '{}' failed on try {attempt}: {e:#}", node.name);
+                        tokio::time::sleep(std::time::Duration::from_millis(node.settings.wait_ms())).await;
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            match r {
+                Err(e) if node.settings.continue_on_error() => {
+                    let msg = format!("{e:#}");
+                    notice = Some(format!("failed{} — continued: {msg}", if tries > 1 { format!(" after {tries} tries") } else { String::new() }));
+                    let items: Items = if first_input.is_empty() {
+                        vec![serde_json::json!({ "error": msg })]
+                    } else {
+                        first_input
+                            .into_iter()
+                            .map(|mut it| {
+                                if let Some(o) = it.as_object_mut() {
+                                    o.insert("error".into(), Value::String(msg.clone()));
+                                }
+                                it
+                            })
+                            .collect()
+                    };
+                    let mut outs = vec![vec![]; n_out];
+                    outs[0] = items;
+                    Ok(outs)
+                }
+                Err(e) if tries > 1 => Err(e.context(format!("failed after {tries} tries"))),
+                other => other,
+            }
         };
 
         match result {
@@ -135,6 +230,7 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
                     duration_ms: t0.elapsed().as_millis(),
                     outputs: outputs.clone(),
                     error: None,
+                    notice,
                 });
                 node_outputs.insert(node.name.clone(), outputs.first().cloned().unwrap_or_default());
                 // "last output" = the first non-empty output of the most recent node
@@ -173,6 +269,7 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
                     duration_ms: t0.elapsed().as_millis(),
                     outputs: vec![],
                     error: Some(format!("{e:#}")),
+                    notice,
                 });
                 error = Some(msg);
                 break;
@@ -198,8 +295,49 @@ fn finish(id: String, mode: String, started_at: String, node_runs: Vec<NodeRun>,
 
 /// Run a workflow and persist the execution record (subject to retention settings).
 pub async fn run_and_record(state: &AppState, req: RunRequest, actor: &str) -> RunResult {
+    let wf_meta = (req.workflow.id.clone(), req.workflow.name.clone(), req.workflow.settings.error_workflow.clone(), req.mode.clone());
+    let res = {
+        let _permit = state.exec_limit.acquire().await.expect("semaphore closed");
+        record(state, req, actor).await
+    };
+    if res.status == "error" {
+        run_error_workflow(state, &wf_meta, &res).await;
+    }
+    res
+}
+
+/// Runs the failed workflow's error workflow (production runs only; never for
+/// test runs or for failures of an error workflow itself).
+async fn run_error_workflow(state: &AppState, meta: &(String, String, String, String), res: &RunResult) {
+    let (wf_id, wf_name, error_wf, mode) = meta;
+    if error_wf.is_empty() || is_test_mode(mode) || mode == "error" || error_wf == wf_id {
+        return;
+    }
+    let target = match state.db.get_workflow(error_wf) {
+        Ok(Some(w)) => w,
+        _ => {
+            tracing::warn!("error workflow {error_wf} of workflow {wf_id} not found");
+            return;
+        }
+    };
+    let trigger = match target.nodes.iter().find(|n| n.node_type == "errorTrigger" && !n.disabled) {
+        Some(n) => n.id.clone(),
+        None => {
+            tracing::warn!("error workflow '{}' has no Error Trigger", target.name);
+            return;
+        }
+    };
+    let last_node = res.node_runs.last().map(|r| r.node_name.clone()).unwrap_or_default();
+    let item = serde_json::json!({
+        "execution": { "id": res.execution_id, "error": res.error, "lastNode": last_node, "mode": mode, "startedAt": res.started_at },
+        "workflow": { "id": wf_id, "name": wf_name },
+    });
+    let req = RunRequest { workflow: target, mode: "error".into(), start_node: Some(trigger), trigger_items: Some(vec![item]), depth: 0, pins: HashMap::new() };
     let _permit = state.exec_limit.acquire().await.expect("semaphore closed");
-    record(state, req, actor).await
+    let r = record(state, req, &format!("error handler for workflow {wf_id}")).await;
+    if r.status != "success" {
+        tracing::warn!("error workflow execution {} failed too", r.execution_id);
+    }
 }
 
 /// A sub-workflow run: recorded like any execution, but it doesn't take another
@@ -240,10 +378,10 @@ async fn record(state: &AppState, req: RunRequest, actor: &str) -> RunResult {
 mod tests {
     use super::*;
     use crate::models::{Connection, Node};
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     fn node(id: &str, t: &str, params: Value) -> Node {
-        Node { id: id.into(), name: id.into(), node_type: t.into(), position: [0.0, 0.0], parameters: params.as_object().cloned().unwrap_or_default(), disabled: false }
+        Node { id: id.into(), name: id.into(), node_type: t.into(), position: [0.0, 0.0], parameters: params.as_object().cloned().unwrap_or_default(), disabled: false, settings: Default::default() }
     }
     fn conn(s: &str, so: usize, t: &str, ti: usize) -> Connection {
         Connection { source: s.into(), source_output: so, target: t.into(), target_input: ti }
@@ -252,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn branching_and_merge() {
         let state = crate::test_state();
-        let wf = Workflow {
+        let wf = Workflow { settings: Default::default(),
             id: "w".into(), name: "t".into(), active: false, created_at: String::new(), updated_at: String::new(),
             nodes: vec![
                 node("Start", "manualTrigger", json!({"testData": "[{\"n\":1},{\"n\":5},{\"n\":10}]"})),
@@ -269,7 +407,7 @@ mod tests {
             ],
         };
         wf.validate().unwrap();
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
         assert_eq!(res.status, "success", "{:?}", res.error);
         assert_eq!(res.node_runs.last().unwrap().node_name, "Merge");
         let out = &res.last_output;
@@ -282,7 +420,7 @@ mod tests {
     #[tokio::test]
     async fn merge_runs_with_partial_input() {
         let state = crate::test_state();
-        let wf = Workflow {
+        let wf = Workflow { settings: Default::default(),
             id: "w".into(), name: "t".into(), active: false, created_at: String::new(), updated_at: String::new(),
             nodes: vec![
                 node("Start", "manualTrigger", json!({})),
@@ -291,16 +429,16 @@ mod tests {
             ],
             connections: vec![conn("Start", 0, "If", 0), conn("If", 0, "Merge", 0), conn("If", 1, "Merge", 1)],
         };
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
         assert_eq!(res.status, "success");
         assert_eq!(res.node_runs.len(), 3);
     }
 
     fn wf_of(nodes: Vec<Node>, connections: Vec<Connection>) -> Workflow {
-        Workflow { id: uuid::Uuid::new_v4().to_string(), name: "t".into(), active: false, created_at: String::new(), updated_at: String::new(), nodes, connections }
+        Workflow { settings: Default::default(), id: uuid::Uuid::new_v4().to_string(), name: "t".into(), active: false, created_at: String::new(), updated_at: String::new(), nodes, connections }
     }
     fn req(wf: Workflow) -> RunRequest {
-        RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }
+        RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }
     }
 
     #[tokio::test]
@@ -369,20 +507,98 @@ mod tests {
         let id = selfish.id.clone();
         selfish.nodes[1].parameters.insert("workflowId".into(), json!(id));
         state.db.save_workflow(&mut selfish).unwrap();
-        let res = run(&state, RunRequest { workflow: selfish, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: selfish, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
         assert_eq!(res.status, "error");
         assert!(res.error.unwrap().contains("nested more than"));
     }
 
     #[tokio::test]
+    async fn retries_and_continue_on_error() {
+        let state = crate::test_state();
+        let mut boom = node("Boom", "code", json!({ "code": "throw \"down\"" }));
+        boom.settings = crate::models::NodeSettings { retry_on_fail: true, max_tries: 3, wait_between_tries: 10, ..Default::default() };
+        let wf = wf_of(vec![node("Start", "manualTrigger", json!({})), boom.clone()], vec![conn("Start", 0, "Boom", 0)]);
+        let t = std::time::Instant::now();
+        let res = run(&state, req(wf), "e".into()).await;
+        assert_eq!(res.status, "error");
+        assert!(res.error.as_deref().unwrap().contains("failed after 3 tries"), "{:?}", res.error);
+        assert!(t.elapsed().as_millis() >= 20, "waited between tries");
+
+        boom.settings.on_error = "continue".into();
+        let wf = wf_of(
+            vec![node("Start", "manualTrigger", json!({ "testData": "[{\"id\":1}]" })), boom, node("Next", "noOp", json!({}))],
+            vec![conn("Start", 0, "Boom", 0), conn("Boom", 0, "Next", 0)],
+        );
+        let res = run(&state, req(wf), "e".into()).await;
+        assert_eq!(res.status, "success");
+        assert_eq!(res.last_output[0]["id"], json!(1));
+        assert!(res.last_output[0]["error"].as_str().unwrap().contains("down"));
+        assert!(res.node_runs[1].notice.as_deref().unwrap().contains("continued"));
+    }
+
+    #[tokio::test]
+    async fn pins_only_apply_to_test_runs_and_vars_resolve() {
+        let state = crate::test_state();
+        state.db.set_variable("GREETING", "hello", "").unwrap();
+        let wf = wf_of(
+            vec![
+                node("Start", "manualTrigger", json!({})),
+                node("Slow", "set", json!({ "fields": [{ "name": "real", "value": "{{ $vars.GREETING }}" }] })),
+            ],
+            vec![conn("Start", 0, "Slow", 0)],
+        );
+        let mut r = req(wf.clone());
+        r.pins.insert("Slow".into(), vec![json!({ "pinned": true })]);
+        let res = run(&state, r, "e".into()).await;
+        assert_eq!(res.last_output, vec![json!({ "pinned": true })]);
+        assert_eq!(res.node_runs[1].notice.as_deref(), Some("pinned data"));
+
+        let mut r = req(wf);
+        r.mode = "webhook".into();
+        r.pins.insert("Slow".into(), vec![json!({ "pinned": true })]);
+        let res = run(&state, r, "e".into()).await;
+        assert_eq!(res.last_output, vec![json!({ "real": "hello" })]);
+    }
+
+    #[tokio::test]
+    async fn error_workflow_runs_for_production_failures_only() {
+        let state = crate::test_state();
+        let mut handler = wf_of(
+            vec![node("On error", "errorTrigger", json!({})), node("Log", "set", json!({ "fields": [{ "name": "failed", "value": "{{ $json.workflow.name }}: {{ $json.execution.lastNode }}" }] }))],
+            vec![conn("On error", 0, "Log", 0)],
+        );
+        state.db.save_workflow(&mut handler).unwrap();
+        let mut failing = wf_of(
+            vec![node("Tick", "schedule", json!({})), node("Boom", "code", json!({ "code": "throw \"x\"" }))],
+            vec![conn("Tick", 0, "Boom", 0)],
+        );
+        failing.name = "Nightly sync".into();
+        failing.settings.error_workflow = handler.id.clone();
+
+        let mut r = req(failing.clone());
+        r.mode = "manual".into();
+        run_and_record(&state, r, "t").await;
+        assert!(state.db.list_executions(Some(&handler.id), 10).unwrap().is_empty(), "test runs don't alert");
+
+        let mut r = req(failing);
+        r.mode = "schedule".into();
+        let res = run_and_record(&state, r, "t").await;
+        assert_eq!(res.status, "error");
+        let alerts = state.db.list_executions(Some(&handler.id), 10).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["mode"], "error");
+        assert_eq!(alerts[0]["status"], "success");
+    }
+
+    #[tokio::test]
     async fn errors_stop_execution() {
         let state = crate::test_state();
-        let wf = Workflow {
+        let wf = Workflow { settings: Default::default(),
             id: "w".into(), name: "t".into(), active: false, created_at: String::new(), updated_at: String::new(),
             nodes: vec![node("Start", "manualTrigger", json!({})), node("Code", "code", json!({"code": "throw \"boom\""}))],
             connections: vec![conn("Start", 0, "Code", 0)],
         };
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
         assert_eq!(res.status, "error");
         assert!(res.error.unwrap().contains("boom"));
     }

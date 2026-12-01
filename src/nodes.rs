@@ -115,6 +115,11 @@ pub fn descriptions() -> &'static Vec<Value> {
                 "inputs": 0, "outputs": ["main"], "parameters": []
             }),
             json!({
+                "type": "errorTrigger", "displayName": "Error Trigger", "group": "trigger", "color": "#cc2222",
+                "description": "Starts this workflow when another workflow that names it as its error workflow fails. Item: {execution: {id, error, lastNode, mode}, workflow: {id, name}}.",
+                "inputs": 0, "outputs": ["main"], "parameters": []
+            }),
+            json!({
                 "type": "switch", "displayName": "Switch", "group": "action", "color": "#506000",
                 "description": "Routes each item to the output of the first rule whose value matches (or every matching rule).",
                 "inputs": 1, "outputs": ["fallback"], "dynamicOutputs": true,
@@ -205,6 +210,8 @@ pub struct NodeCtx<'a> {
     pub node_state: &'a std::sync::Mutex<HashMap<String, Value>>,
     /// Sub-workflow nesting depth.
     pub depth: usize,
+    /// `$vars` for expressions.
+    pub vars: &'a Map<String, Value>,
 }
 
 impl<'a> NodeCtx<'a> {
@@ -221,16 +228,20 @@ impl<'a> NodeCtx<'a> {
     }
 
     /// Parameter with `{{ }}` expressions resolved against `item`.
-    pub fn param(&self, name: &str, item: &Value, idx: usize) -> Result<Value> {
-        let ctx = ExprCtx {
+    pub fn expr_ctx<'b>(&'b self, item: &'b Value, idx: usize) -> ExprCtx<'b> {
+        ExprCtx {
             item,
             item_index: idx,
             node_outputs: self.node_outputs,
             execution_id: self.execution_id,
             workflow_id: &self.workflow.id,
             workflow_name: &self.workflow.name,
-        };
-        expr::resolve_value(&self.raw(name), &ctx).with_context(|| format!("parameter '{name}'"))
+            vars: self.vars,
+        }
+    }
+
+    pub fn param(&self, name: &str, item: &Value, idx: usize) -> Result<Value> {
+        expr::resolve_value(&self.raw(name), &self.expr_ctx(item, idx)).with_context(|| format!("parameter '{name}'"))
     }
 
     pub fn param_str(&self, name: &str, item: &Value, idx: usize) -> Result<String> {
@@ -294,7 +305,7 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
             let items = to_items(data);
             Ok(vec![if items.is_empty() { vec![json!({})] } else { items }])
         }
-        "webhook" | "workflowTrigger" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
+        "webhook" | "workflowTrigger" | "errorTrigger" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
         "switch" => exec_switch(ctx, input),
         "splitInBatches" => exec_split(ctx, input),
         "executeWorkflow" => exec_subworkflow(ctx, input).await.map(|i| vec![i]),
@@ -350,15 +361,7 @@ fn exec_set(ctx: &NodeCtx, input: Items) -> Result<Items> {
             if name.is_empty() {
                 continue;
             }
-            let ectx = ExprCtx {
-                item,
-                item_index: idx,
-                node_outputs: ctx.node_outputs,
-                execution_id: ctx.execution_id,
-                workflow_id: &ctx.workflow.id,
-                workflow_name: &ctx.workflow.name,
-            };
-            let val = expr::resolve_value(&f["value"], &ectx).with_context(|| format!("field '{name}'"))?;
+            let val = expr::resolve_value(&f["value"], &ctx.expr_ctx(item, idx)).with_context(|| format!("field '{name}'"))?;
             set_path(&mut new_item, name, val);
         }
         out.push(new_item);
@@ -440,19 +443,12 @@ fn exec_switch(ctx: &NodeCtx, input: Items) -> Result<Vec<Items>> {
     let mut outs = vec![vec![]; n_out];
     for (idx, item) in input.into_iter().enumerate() {
         let v = ctx.param("value", &item, idx)?;
-        let ectx = ExprCtx {
-            item: &item,
-            item_index: idx,
-            node_outputs: ctx.node_outputs,
-            execution_id: ctx.execution_id,
-            workflow_id: &ctx.workflow.id,
-            workflow_name: &ctx.workflow.name,
-        };
+        let ectx = ctx.expr_ctx(&item, idx);
         let mut matched = false;
         for (j, r) in rules.iter().enumerate() {
             let rv = expr::resolve_value(&r["value"], &ectx).with_context(|| format!("rule {j}"))?;
             if compare(&op, &v, &rv)? {
-                outs[j].push(item.clone());
+                outs[j].push(ectx.item.clone());
                 matched = true;
                 if !to_all {
                     break;
@@ -460,7 +456,7 @@ fn exec_switch(ctx: &NodeCtx, input: Items) -> Result<Vec<Items>> {
             }
         }
         if !matched && has_fallback {
-            outs[n_out - 1].push(item);
+            outs[n_out - 1].push(item.clone());
         }
     }
     Ok(outs)
@@ -518,6 +514,7 @@ async fn exec_subworkflow(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
             start_node: Some(trigger.clone()),
             trigger_items: Some(b),
             depth: ctx.depth + 1,
+            pins: Default::default(),
         };
         let res = crate::engine::run_nested(ctx.state, req, &actor).await;
         if res.status != "success" {
@@ -704,7 +701,7 @@ mod tests {
 
     #[test]
     fn switch_outputs_follow_rules() {
-        let mut n = Node { id: "s".into(), name: "S".into(), node_type: "switch".into(), position: [0.0, 0.0], parameters: Map::new(), disabled: false };
+        let mut n = Node { id: "s".into(), name: "S".into(), node_type: "switch".into(), position: [0.0, 0.0], parameters: Map::new(), disabled: false, settings: Default::default() };
         assert_eq!(node_outputs(&n), vec!["fallback"]);
         n.parameters.insert("rules".into(), json!([{"name": "urgent", "value": "high"}, {"name": "", "value": "low"}]));
         n.parameters.insert("fallback".into(), json!(false));

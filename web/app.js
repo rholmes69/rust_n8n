@@ -71,6 +71,7 @@ function shell(active, ...content) {
         link('#/workflows', 'Workflows', 'workflows'),
         link('#/executions', 'Executions', 'executions'),
         link('#/credentials', 'Credentials', 'credentials'),
+        link('#/variables', 'Variables', 'variables'),
         link('#/settings', S.me && S.me.role === 'admin' ? 'Settings & Audit' : 'Settings', 'settings')),
       h('span', { class: 'spacer' }),
       h('span', { class: 'user' }, S.me ? `${S.me.email} (${S.me.role})` : ''),
@@ -163,8 +164,9 @@ async function editorPage(id) {
   const [wf, creds, cpInfo, wfs] = await Promise.all([api('GET', '/workflows/' + id), api('GET', '/credentials'), api('GET', '/copilot/settings'), api('GET', '/workflows')]);
   S.creds = creds;
   S.workflows = wfs;
+  const pins = await api('GET', `/workflows/${id}/pins`);
   S.copilotInfo = cpInfo;
-  E = { wf, sel: null, dirty: false, run: null, pan: { x: 40, y: 20 }, zoom: 1, drag: null, outTab: 0, panel: (S.lastPanel || 'node') };
+  E = { wf, sel: null, dirty: false, run: null, pan: { x: 40, y: 20 }, zoom: 1, drag: null, outTab: 0, panel: (S.lastPanel || 'node'), pins };
 
   const nameInput = h('input', { class: 'name', value: wf.name, oninput: (e) => { E.wf.name = e.target.value; setDirty(); } });
   const dirtyEl = h('span', { class: 'dirty' });
@@ -231,7 +233,7 @@ function exportWf() {
 }
 
 function setDirty() { E.dirty = true; E.dirtyEl.textContent = '● unsaved changes'; }
-function wfPayload() { return { name: E.wf.name, nodes: E.wf.nodes, connections: E.wf.connections }; }
+function wfPayload() { return { name: E.wf.name, nodes: E.wf.nodes, connections: E.wf.connections, settings: E.wf.settings || {} }; }
 
 async function save() {
   const r = await api('PUT', '/workflows/' + E.wf.id, wfPayload());
@@ -339,7 +341,9 @@ function renderCanvas() {
       h('div', { class: 'stripe', style: { background: d.color } }),
       h('div', { class: 'title', title: node.name }, node.name),
       h('div', { class: 'sub' }, d.displayName + (node.disabled ? ' (disabled)' : '')),
-      run ? h('div', { class: 'count' }, run.error ? '✕ error' : '✓ ' + run.outputs.map((o) => o.length).join(' / ') + ' items') : null);
+      run ? h('div', { class: 'count' }, run.error ? '✕ error' : '✓ ' + run.outputs.map((o) => o.length).join(' / ') + ' items') : null,
+      E.pins[node.id] ? h('div', { class: 'pin-badge', title: 'Output pinned for test runs' }, '📌') : null,
+      node.settings && node.settings.retryOnFail ? h('div', { class: 'retry-badge', title: 'Retries on failure' }, '↻') : null);
     for (let i = 0; i < d.inputs; i++) {
       el.append(h('div', { class: 'port in', 'data-node': node.id, 'data-idx': i, style: { top: portY(i, d.inputs, H) - 7 + 'px' }, title: d.inputs > 1 ? `Input ${i + 1}` : 'Input' }));
     }
@@ -478,6 +482,47 @@ function renderSide() {
   if (E.panel === 'copilot') renderCopilot(); else renderNodeSide();
 }
 
+function nodeSettingsBox(node) {
+  const st = node.settings || {};
+  const upd = (k, v) => { node.settings = { ...(node.settings || {}), [k]: v }; setDirty(); renderCanvas(); };
+  return h('details', { class: 'node-settings', open: st.retryOnFail || st.onError === 'continue' || st.notes ? true : null },
+    h('summary', {}, 'Settings'),
+    h('label', { class: 'switch', style: { marginTop: '8px' } }, h('input', { type: 'checkbox', checked: !!st.retryOnFail, onchange: (e) => upd('retryOnFail', e.target.checked) }), 'Retry on fail'),
+    h('div', { class: 'grid2' },
+      h('div', {}, h('label', {}, 'Max tries'), h('input', { type: 'number', min: 1, max: 10, value: st.maxTries || 3, onchange: (e) => upd('maxTries', Number(e.target.value)) })),
+      h('div', {}, h('label', {}, 'Wait between tries (ms)'), h('input', { type: 'number', min: 0, max: 60000, value: st.waitBetweenTries || 1000, onchange: (e) => upd('waitBetweenTries', Number(e.target.value)) }))),
+    h('label', {}, 'On error'),
+    h('select', { onchange: (e) => upd('onError', e.target.value) },
+      h('option', { value: 'stop', selected: st.onError !== 'continue' ? 'selected' : null }, 'Stop the workflow'),
+      h('option', { value: 'continue', selected: st.onError === 'continue' ? 'selected' : null }, 'Continue (pass items on with an "error" field)')),
+    h('label', {}, 'Notes'),
+    h('textarea', { rows: 2, value: st.notes || '', style: { fontFamily: 'inherit' }, onchange: (e) => upd('notes', e.target.value) }));
+}
+
+function pinBox(node, run) {
+  const pinned = E.pins[node.id];
+  const save = async (items) => {
+    try {
+      await api('PUT', `/workflows/${E.wf.id}/pins/${encodeURIComponent(node.id)}`, { items });
+      E.pins[node.id] = items; toast('Output pinned — test runs use it instead of running the node'); renderCanvas(); renderSide();
+    } catch (e) { toast(e.message, true); }
+  };
+  const btns = [];
+  if (run && !run.error && run.outputs[0] && run.outputs[0].length && !pinned) {
+    btns.push(h('button', { class: 'small', title: 'Freeze this output so test runs reuse it', onclick: () => save(run.outputs[0]) }, '📌 Pin output'));
+  }
+  if (pinned) {
+    const ta = h('textarea', { rows: 6, value: pretty(pinned) });
+    btns.push(
+      h('button', { class: 'small', onclick: async () => { await api('DELETE', `/workflows/${E.wf.id}/pins/${encodeURIComponent(node.id)}`); delete E.pins[node.id]; renderCanvas(); renderSide(); } }, 'Unpin'),
+      h('details', {}, h('summary', { class: 'help' }, 'Edit pinned data'), ta,
+        h('button', { class: 'small', onclick: () => { try { const v = JSON.parse(ta.value); save(Array.isArray(v) ? v : [v]); } catch (e) { toast('Invalid JSON: ' + e.message, true); } } }, 'Save pinned data')));
+  } else if (!run) {
+    btns.push(h('button', { class: 'small', onclick: () => save([{}]) }, '📌 Pin sample data'));
+  }
+  return h('div', { class: 'row', style: { flexWrap: 'wrap', marginBottom: '6px' } }, btns);
+}
+
 function renderNodeSide() {
   const side = E.sideBody;
   if (!E.sel || E.sel.kind !== 'node') {
@@ -485,6 +530,12 @@ function renderNodeSide() {
     side.replaceChildren(...[
       h('h3', {}, 'Workflow'),
       h('div', { class: 'desc' }, 'Click a node to edit it. Drag nodes in from the left panel.'),
+      h('div', { class: 'card' },
+        h('b', {}, 'Error workflow'),
+        h('div', { class: 'help' }, 'Runs when this workflow fails on a webhook or schedule (not on test runs). It must start with an Error Trigger.'),
+        h('select', { style: { marginTop: '6px' }, onchange: (e) => { E.wf.settings = { ...(E.wf.settings || {}), errorWorkflow: e.target.value }; setDirty(); } },
+          h('option', { value: '' }, '— none —'),
+          (S.workflows || []).filter((w) => w.id !== E.wf.id).map((w) => h('option', { value: w.id, selected: (E.wf.settings || {}).errorWorkflow === w.id ? 'selected' : null }, w.name)))),
       E.sel && E.sel.kind === 'edge' ? h('div', { class: 'card' }, 'Connection selected. ', h('button', { class: 'small danger', onclick: removeSelection }, 'Delete connection')) : null,
       h('div', { class: 'card' },
         h('b', {}, 'Expressions'),
@@ -516,8 +567,12 @@ function renderNodeSide() {
     else parts.push(h('label', {}, p.label), paramInput(node, p));
     if (p.help) parts.push(h('div', { class: 'help' }, p.help));
   }
+  parts.push(nodeSettingsBox(node));
   const run = E.run && E.run[node.id];
-  parts.push(h('h3', { style: { marginTop: '22px' } }, 'Output'));
+  const pinned = E.pins[node.id];
+  parts.push(h('h3', { style: { marginTop: '22px' } }, 'Output', pinned ? h('span', { class: 'badge', style: { marginLeft: '8px' } }, '📌 pinned') : null));
+  parts.push(pinBox(node, run));
+  if (run && run.notice) parts.push(h('div', { class: 'notice' }, run.notice));
   if (!run) parts.push(h('div', { class: 'help' }, 'Execute the workflow to see this node\'s output.'));
   else if (run.error) parts.push(h('pre', { class: 'json', style: { background: '#450a0a' } }, run.error));
   else {
@@ -589,7 +644,7 @@ function cpSpeak(text) {
 }
 
 function cpApply(w) {
-  E.wf.name = w.name; E.wf.nodes = w.nodes; E.wf.connections = w.connections;
+  E.wf.name = w.name; E.wf.nodes = w.nodes; E.wf.connections = w.connections; if (w.settings) E.wf.settings = w.settings;
   if (E.nameInput) E.nameInput.value = w.name;
   if (E.sel && (E.sel.kind === 'edge' || !E.wf.nodes.some((n) => n.id === E.sel.id))) E.sel = null;
   setDirty(); renderCanvas();
@@ -828,6 +883,36 @@ async function credentialsPage() {
             h('button', { class: 'small danger', onclick: async () => { if (confirm(`Delete credential "${c.name}"?`)) { await api('DELETE', '/credentials/' + c.id); route(); } } }, 'Delete'))))))));
 }
 
+// ------------------------------------------------------------------ variables
+async function variablesPage() {
+  const list = await api('GET', '/variables');
+  const isAdmin = S.me.role === 'admin';
+  const key = h('input', { placeholder: 'KEY (letters, digits, _)' });
+  const val = h('input', { placeholder: 'value' });
+  const desc = h('input', { placeholder: 'description (optional)' });
+  const saveVar = async (k, v, d) => {
+    try { await api('PUT', '/variables/' + encodeURIComponent(k), { value: v, description: d }); toast('Saved'); route(); } catch (e) { toast(e.message, true); }
+  };
+  shell('variables', h('div', { class: 'page' },
+    h('h1', {}, 'Variables'),
+    h('div', { class: 'help', style: { marginBottom: '12px' } },
+      'Use them in any parameter as {{ $vars.KEY }} — e.g. base URLs or IDs that differ between test and production. ',
+      'An environment variable N8R_VAR_KEY on the server overrides the stored value. Don\'t store secrets here; use Credentials.'),
+    isAdmin ? h('div', { class: 'card' }, h('div', { class: 'row' }, key, val, desc,
+      h('button', { class: 'primary', onclick: () => saveVar(key.value.trim(), val.value, desc.value) }, 'Add'))) : null,
+    list.length === 0 ? h('div', { class: 'card empty' }, 'No variables yet.') :
+      h('table', {},
+        h('tr', {}, h('th', {}, 'Key'), h('th', {}, 'Value'), h('th', {}, 'Description'), h('th', {}, 'Source'), h('th', {}, '')),
+        list.map((v) => {
+          const vi = h('input', { value: v.value, disabled: !isAdmin || v.source === 'environment' });
+          return h('tr', {},
+            h('td', {}, h('code', {}, v.key)), h('td', {}, vi), h('td', {}, v.description || ''), h('td', {}, v.source),
+            h('td', {}, isAdmin && v.source !== 'environment' ? h('div', { class: 'row' },
+              h('button', { class: 'small', onclick: () => saveVar(v.key, vi.value, v.description || '') }, 'Save'),
+              h('button', { class: 'small danger', onclick: async () => { if (confirm(`Delete ${v.key}?`)) { await api('DELETE', '/variables/' + encodeURIComponent(v.key)); route(); } } }, 'Delete')) : ''));
+        }))));
+}
+
 // ------------------------------------------------------------------ settings / users / audit
 async function copilotSettingsCard(isAdmin) {
   const info = await api('GET', '/copilot/settings');
@@ -935,6 +1020,7 @@ async function route() {
     if (path.startsWith('/workflow/')) return await editorPage(path.slice('/workflow/'.length));
     if (path === '/executions') return await executionsPage(params);
     if (path === '/credentials') return await credentialsPage();
+    if (path === '/variables') return await variablesPage();
     if (path === '/settings') return await settingsPage();
     return await workflowsPage();
   } catch (e) { toast(e.message, true); }
