@@ -73,6 +73,24 @@ pub fn sync(state: Arc<AppState>, wf: &Workflow) {
     }
 }
 
+/// Next fire times of every enabled Schedule Trigger in active workflows.
+pub fn upcoming(state: &AppState, limit: usize) -> Vec<serde_json::Value> {
+    let mut out = vec![];
+    for wf in state.db.list_workflows().unwrap_or_default().into_iter().filter(|w| w.active) {
+        for n in wf.nodes.iter().filter(|n| n.node_type == "schedule" && !n.disabled) {
+            let expr = nodes::normalize_cron(n.parameters.get("cron").and_then(|v| v.as_str()).unwrap_or(""));
+            if let Ok(s) = cron::Schedule::from_str(&expr) {
+                if let Some(next) = s.upcoming(chrono::Local).next() {
+                    out.push(serde_json::json!({ "workflowId": wf.id, "workflowName": wf.name, "node": n.name, "cron": expr, "next": next.to_rfc3339() }));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a["next"].as_str().cmp(&b["next"].as_str()));
+    out.truncate(limit);
+    out
+}
+
 pub fn remove(state: &AppState, wf_id: &str) {
     let mut map = state.schedules.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(handles) = map.remove(wf_id) {

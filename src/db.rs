@@ -77,6 +77,30 @@ CREATE TABLE IF NOT EXISTS audit_log (
     ip TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE TABLE IF NOT EXISTS workflow_versions (
+    workflow_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    nodes TEXT NOT NULL,
+    connections TEXT NOT NULL,
+    settings TEXT NOT NULL,
+    author TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workflow_id, version)
+);
+-- Per-node timings for the dashboard: names and numbers only, never item data.
+CREATE TABLE IF NOT EXISTS node_stats (
+    execution_id TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    node_name TEXT NOT NULL,
+    node_type TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    items_out INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    started_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_node_stats_started ON node_stats(started_at);
 CREATE TABLE IF NOT EXISTS pins (
     workflow_id TEXT NOT NULL,
     node_id TEXT NOT NULL,
@@ -373,7 +397,150 @@ impl Db {
     }
 
     pub fn prune_executions(&self, older_than: &str) -> Result<usize> {
-        Ok(self.c().execute("DELETE FROM executions WHERE started_at < ?1", [older_than])?)
+        let c = self.c();
+        c.execute("DELETE FROM node_stats WHERE started_at < ?1", [older_than])?;
+        Ok(c.execute("DELETE FROM executions WHERE started_at < ?1", [older_than])?)
+    }
+
+    pub fn insert_node_stats(&self, execution_id: &str, workflow_id: &str, rows: &[(String, String, i64, i64, bool, String)]) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for (name, ntype, ms, items, failed, started) in rows {
+            tx.execute(
+                "INSERT INTO node_stats (execution_id,workflow_id,node_name,node_type,duration_ms,items_out,failed,started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![execution_id, workflow_id, name, ntype, ms, items, *failed as i64, started],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Dashboard numbers for executions started after `since` (RFC 3339).
+    pub fn stats(&self, since: &str) -> Result<Value> {
+        let c = self.c();
+        let (total, ok, err, running): (i64, i64, i64, i64) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(status='success'),0), COALESCE(SUM(status='error'),0), COALESCE(SUM(status='running'),0)
+             FROM executions WHERE started_at >= ?1",
+            [since],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let avg_ms: Option<f64> = c.query_row(
+            "SELECT AVG((julianday(finished_at) - julianday(started_at)) * 86400000.0) FROM executions WHERE started_at >= ?1 AND finished_at IS NOT NULL",
+            [since],
+            |r| r.get(0),
+        )?;
+        let mut st = c.prepare(
+            "SELECT substr(started_at,1,13) h, SUM(status='success'), SUM(status='error') FROM executions WHERE started_at >= ?1 GROUP BY h ORDER BY h",
+        )?;
+        let by_hour = st
+            .query_map([since], |r| Ok(json!({ "hour": format!("{}:00:00Z", r.get::<_, String>(0)?), "success": r.get::<_, i64>(1)?, "error": r.get::<_, i64>(2)? })))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut st = c.prepare(
+            "SELECT e.workflow_id, e.workflow_name, COUNT(*), MAX(e.started_at),
+                    (SELECT error FROM executions x WHERE x.workflow_id=e.workflow_id AND x.status='error' ORDER BY started_at DESC LIMIT 1)
+             FROM executions e WHERE e.started_at >= ?1 AND e.status='error' GROUP BY e.workflow_id ORDER BY 3 DESC LIMIT 10",
+        )?;
+        let failing = st
+            .query_map([since], |r| {
+                Ok(json!({ "workflowId": r.get::<_, String>(0)?, "workflowName": r.get::<_, String>(1)?, "errors": r.get::<_, i64>(2)?,
+                           "lastAt": r.get::<_, String>(3)?, "lastError": r.get::<_, Option<String>>(4)? }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut st = c.prepare(
+            "SELECT s.workflow_id, COALESCE(w.name, s.workflow_id), s.node_name, s.node_type, COUNT(*), AVG(s.duration_ms), MAX(s.duration_ms), SUM(s.failed)
+             FROM node_stats s LEFT JOIN workflows w ON w.id = s.workflow_id
+             WHERE s.started_at >= ?1 GROUP BY s.workflow_id, s.node_name ORDER BY 6 DESC LIMIT 10",
+        )?;
+        let slowest = st
+            .query_map([since], |r| {
+                Ok(json!({ "workflowId": r.get::<_, String>(0)?, "workflowName": r.get::<_, String>(1)?, "node": r.get::<_, String>(2)?,
+                           "type": r.get::<_, String>(3)?, "runs": r.get::<_, i64>(4)?, "avgMs": r.get::<_, f64>(5)?.round(),
+                           "maxMs": r.get::<_, i64>(6)?, "failures": r.get::<_, i64>(7)? }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut st = c.prepare("SELECT mode, COUNT(*) FROM executions WHERE started_at >= ?1 GROUP BY mode ORDER BY 2 DESC")?;
+        let by_mode = st
+            .query_map([since], |r| Ok(json!({ "mode": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)? })))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({
+            "totals": { "total": total, "success": ok, "error": err, "running": running,
+                        "failureRate": if total > 0 { err as f64 / total as f64 } else { 0.0 }, "avgMs": avg_ms.map(|v| v.round()) },
+            "byHour": by_hour, "topFailing": failing, "slowestNodes": slowest, "byMode": by_mode,
+        }))
+    }
+
+    pub fn count_running(&self) -> Result<i64> {
+        Ok(self.c().query_row("SELECT COUNT(*) FROM executions WHERE status='running'", [], |r| r.get(0))?)
+    }
+
+    // ------------------------------------------------------------ versions
+
+    /// Stores a snapshot when the definition differs from the latest version. Returns the version number.
+    pub fn add_version(&self, wf: &Workflow, author: &str, note: &str) -> Result<i64> {
+        let nodes = serde_json::to_string(&wf.nodes)?;
+        let conns = serde_json::to_string(&wf.connections)?;
+        let settings = serde_json::to_string(&wf.settings)?;
+        let c = self.c();
+        let last: Option<(i64, String, String, String, String)> = c
+            .query_row(
+                "SELECT version, name, nodes, connections, settings FROM workflow_versions WHERE workflow_id=?1 ORDER BY version DESC LIMIT 1",
+                [&wf.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((v, n, nd, cn, st)) = &last {
+            if *n == wf.name && *nd == nodes && *cn == conns && *st == settings {
+                return Ok(*v);
+            }
+        }
+        let v = last.map(|l| l.0).unwrap_or(0) + 1;
+        c.execute(
+            "INSERT INTO workflow_versions (workflow_id,version,name,nodes,connections,settings,author,note,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![wf.id, v, wf.name, nodes, conns, settings, author, note, now()],
+        )?;
+        // keep the newest 200
+        c.execute("DELETE FROM workflow_versions WHERE workflow_id=?1 AND version <= ?2", params![wf.id, v - 200])?;
+        Ok(v)
+    }
+
+    pub fn list_versions(&self, wf_id: &str) -> Result<Vec<Value>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT version, name, author, note, created_at, json_array_length(nodes) FROM workflow_versions WHERE workflow_id=?1 ORDER BY version DESC",
+        )?;
+        let rows = st
+            .query_map([wf_id], |r| {
+                Ok(json!({ "version": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "author": r.get::<_, String>(2)?,
+                           "note": r.get::<_, String>(3)?, "createdAt": r.get::<_, String>(4)?, "nodeCount": r.get::<_, i64>(5)? }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_version(&self, wf_id: &str, version: i64) -> Result<Option<Value>> {
+        let row = self
+            .c()
+            .query_row(
+                "SELECT version, name, nodes, connections, settings, author, note, created_at FROM workflow_versions WHERE workflow_id=?1 AND version=?2",
+                params![wf_id, version],
+                |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?))
+                },
+            )
+            .optional()?;
+        Ok(match row {
+            Some((v, name, nodes, conns, settings, author, note, at)) => Some(json!({
+                "version": v, "name": name, "nodes": serde_json::from_str::<Value>(&nodes)?, "connections": serde_json::from_str::<Value>(&conns)?,
+                "settings": serde_json::from_str::<Value>(&settings).unwrap_or(json!({})), "author": author, "note": note, "createdAt": at,
+            })),
+            None => None,
+        })
+    }
+
+    pub fn delete_versions_for(&self, wf_id: &str) -> Result<()> {
+        self.c().execute("DELETE FROM workflow_versions WHERE workflow_id=?1", [wf_id])?;
+        Ok(())
     }
 
     /// Executions left in 'running' state by a crash/restart.
@@ -513,5 +680,35 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_dedupe_and_stats() {
+        let db = Db::open_in_memory().unwrap();
+        let mut wf = Workflow { name: "A".into(), ..Default::default() };
+        db.save_workflow(&mut wf).unwrap();
+        assert_eq!(db.add_version(&wf, "me", "created").unwrap(), 1);
+        assert_eq!(db.add_version(&wf, "me", "").unwrap(), 1, "unchanged saves don't add versions");
+        wf.name = "B".into();
+        assert_eq!(db.add_version(&wf, "you", "").unwrap(), 2);
+        let list = db.list_versions(&wf.id).unwrap();
+        assert_eq!(list[0]["version"], 2);
+        assert_eq!(db.get_version(&wf.id, 1).unwrap().unwrap()["name"], "A");
+
+        db.insert_execution_start("e1", &wf.id, "B", "webhook").unwrap();
+        db.finish_execution("e1", "error", None, Some("boom")).unwrap();
+        db.insert_execution_start("e2", &wf.id, "B", "schedule").unwrap();
+        db.finish_execution("e2", "success", None, None).unwrap();
+        db.insert_node_stats("e2", &wf.id, &[("HTTP".into(), "httpRequest".into(), 120, 3, false, now())]).unwrap();
+        let s = db.stats("2000-01-01T00:00:00Z").unwrap();
+        assert_eq!(s["totals"]["total"], 2);
+        assert_eq!(s["totals"]["failureRate"], 0.5);
+        assert_eq!(s["topFailing"][0]["lastError"], "boom");
+        assert_eq!(s["slowestNodes"][0]["node"], "HTTP");
     }
 }
