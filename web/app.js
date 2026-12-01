@@ -148,9 +148,10 @@ const portY = (i, n, H) => ((i + 1) * H) / (n + 1);
 let E = null; // editor state
 
 async function editorPage(id) {
-  const [wf, creds] = await Promise.all([api('GET', '/workflows/' + id), api('GET', '/credentials')]);
+  const [wf, creds, cpInfo] = await Promise.all([api('GET', '/workflows/' + id), api('GET', '/credentials'), api('GET', '/copilot/settings')]);
   S.creds = creds;
-  E = { wf, sel: null, dirty: false, run: null, pan: { x: 40, y: 20 }, zoom: 1, drag: null, outTab: 0 };
+  S.copilotInfo = cpInfo;
+  E = { wf, sel: null, dirty: false, run: null, pan: { x: 40, y: 20 }, zoom: 1, drag: null, outTab: 0, panel: (S.lastPanel || 'node') };
 
   const nameInput = h('input', { class: 'name', value: wf.name, oninput: (e) => { E.wf.name = e.target.value; setDirty(); } });
   const dirtyEl = h('span', { class: 'dirty' });
@@ -164,6 +165,8 @@ async function editorPage(id) {
   });
   const runBtn = h('button', { class: 'primary', onclick: execute }, '▶ Execute workflow');
   E.runBtn = runBtn;
+  E.nameInput = nameInput;
+  E.activeCb = active;
   E.dirtyEl = dirtyEl;
 
   const palette = h('div', { class: 'palette' },
@@ -195,6 +198,7 @@ async function editorPage(id) {
       nameInput, dirtyEl, h('span', { class: 'spacer' }),
       h('button', { class: 'small', onclick: () => { location.hash = '#/executions?workflowId=' + E.wf.id; } }, 'Executions'),
       h('button', { class: 'small', onclick: exportWf }, 'Export'),
+      h('button', { class: 'small copilot-btn', title: 'AI Copilot (Ctrl+Space)', onclick: () => openCopilot() }, '✨ Copilot'),
       h('label', { class: 'switch' }, active, 'Active'),
       h('button', { onclick: () => save().then(() => toast('Saved')).catch((e) => toast(e.message, true)) }, 'Save'),
       runBtn),
@@ -393,9 +397,11 @@ function bindCanvas() {
   };
   window.onkeydown = (e) => {
     if (!E || !document.body.contains(E.canvas)) return;
+    if (e.ctrlKey && e.code === 'Space') { e.preventDefault(); openCopilot(); return; }
     const tag = (document.activeElement && document.activeElement.tagName) || '';
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
     if ((e.key === 'Delete' || e.key === 'Backspace') && E.sel) { e.preventDefault(); removeSelection(); }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey && cpState().undo.length) { e.preventDefault(); cpUndo(); }
     if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); save().then(() => toast('Saved')).catch((x) => toast(x.message, true)); }
   };
 }
@@ -438,7 +444,14 @@ function paramInput(node, p) {
 }
 
 function renderSide() {
-  const side = E.side;
+  const tab = (key, label) => h('button', { class: 'small' + (E.panel === key ? ' on' : ''), onclick: () => { E.panel = key; S.lastPanel = key; renderSide(); } }, label);
+  E.sideBody = h('div', {});
+  E.side.replaceChildren(h('div', { class: 'tabs side-tabs' }, tab('node', E.sel && E.sel.kind === 'node' ? 'Node' : 'Workflow'), tab('copilot', '✨ Copilot')), E.sideBody);
+  if (E.panel === 'copilot') renderCopilot(); else renderNodeSide();
+}
+
+function renderNodeSide() {
+  const side = E.sideBody;
   if (!E.sel || E.sel.kind !== 'node') {
     const runs = E.run ? Object.values(E.run) : [];
     side.replaceChildren(...[
@@ -490,6 +503,219 @@ function renderSide() {
   }
   parts.push(h('div', { style: { marginTop: '16px' } }, h('button', { class: 'danger', onclick: removeSelection }, 'Delete node')));
   side.replaceChildren(...parts);
+}
+
+// ------------------------------------------------------------------ AI Copilot (chat that edits the workflow)
+const CP_EXAMPLES = [
+  'Build a workflow: when a POST arrives at /intake, if body.priority is "high" send it to https://example.org/alerts, otherwise pass it through',
+  'Every weekday at 7:00, call https://api.example.org/status and stop if status isn\'t "ok"',
+  'Add a node after the selected node that adds a field receivedAt with the current time',
+  'Explain what this workflow does',
+  'Why did the last run fail?',
+];
+
+function cpState() {
+  S.cp = S.cp || {};
+  const id = E ? E.wf.id : '_';
+  if (!S.cp[id]) S.cp[id] = { log: [], history: [], spent: 0, busy: false, abort: null, undo: [], allowRun: false, speak: false, input: '', status: '' };
+  return S.cp[id];
+}
+
+function openCopilot() {
+  E.panel = 'copilot'; S.lastPanel = 'copilot';
+  renderSide();
+  if (E.cpInput) E.cpInput.focus();
+}
+
+function cpLineEl(l) {
+  const prefix = { user: '🗣 ', ai: '✨ ', error: '⚠ ', warn: '△ ', tool: '' }[l.who] || '';
+  return h('div', { class: 'cp-line cp-' + l.who }, prefix + l.text);
+}
+
+function cpLine(who, text) {
+  const cp = cpState();
+  const l = { who, text };
+  cp.log.push(l);
+  if (E.panel === 'copilot' && E.cpLog && document.body.contains(E.cpLog)) {
+    const ex = E.cpLog.querySelector('.cp-examples');
+    if (ex) ex.remove();
+    E.cpLog.append(cpLineEl(l));
+    E.cpLog.scrollTop = E.cpLog.scrollHeight;
+  }
+}
+
+function cpSetStatus(text) {
+  const cp = cpState();
+  cp.status = text;
+  if (E.cpStatus && document.body.contains(E.cpStatus)) {
+    E.cpStatus.replaceChildren(...(cp.busy ? [h('span', { class: 'spinner' }), h('span', {}, text || 'Working…'),
+      h('button', { class: 'small', onclick: () => cp.abort && cp.abort.abort() }, 'Stop')] : []));
+    E.cpStatus.classList.toggle('hidden', !cp.busy);
+  }
+}
+
+function cpSpeak(text) {
+  if (!cpState().speak || !window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(new SpeechSynthesisUtterance(text.slice(0, 400)));
+}
+
+function cpApply(w) {
+  E.wf.name = w.name; E.wf.nodes = w.nodes; E.wf.connections = w.connections;
+  if (E.nameInput) E.nameInput.value = w.name;
+  if (E.sel && (E.sel.kind === 'edge' || !E.wf.nodes.some((n) => n.id === E.sel.id))) E.sel = null;
+  setDirty(); renderCanvas();
+}
+
+function cpUndo() {
+  const cp = cpState();
+  const snap = cp.undo.pop();
+  if (!snap) { cpLine('warn', 'Nothing of the Copilot\'s to undo.'); return; }
+  cpApply(JSON.parse(snap));
+  cpLine('tool', '↩ undid the Copilot\'s last change');
+  if (E.panel === 'copilot') renderSide();
+}
+
+/** Instant commands that need no model. */
+function cpQuick(text) {
+  const words = text.toLowerCase().replace(/[^a-z0-9: ]+/g, ' ').split(/\s+/)
+    .filter((w) => w && !['please', 'copilot', 'hey', 'ok', 'okay', 'now', 'the'].includes(w));
+  while (words.length > 1 && ['it', 'that', 'this', 'workflow'].includes(words[words.length - 1])) words.pop();
+  const s = words.join(' ');
+  const map = {
+    run: execute, execute, 'execute workflow': execute, test: execute, 'run workflow': execute,
+    save: () => save().then(() => toast('Saved')), 'save workflow': () => save().then(() => toast('Saved')),
+    undo: cpUndo, fit: fitView, 'zoom to fit': fitView,
+    activate: () => { if (!E.activeCb.checked) E.activeCb.click(); },
+    deactivate: () => { if (E.activeCb.checked) E.activeCb.click(); },
+    clear: () => cpClear(), 'clear chat': () => cpClear(), 'new chat': () => cpClear(),
+  };
+  return map[s] || null;
+}
+
+function cpClear() {
+  const cp = cpState();
+  cp.log = []; cp.history = []; cp.spent = 0;
+  renderSide();
+}
+
+async function cpSend(raw) {
+  const cp = cpState();
+  const text = (raw || '').trim();
+  if (!text || cp.busy) return;
+  cp.input = '';
+  if (E.cpInput) E.cpInput.value = '';
+  cpLine('user', text);
+  const quick = cpQuick(text);
+  if (quick) { try { await quick(); } catch (e) { cpLine('error', e.message); } return; }
+  if (!S.copilotInfo || !S.copilotInfo.enabled) { cpLine('error', 'The Copilot is turned off. An admin can turn it on in Settings → AI Copilot.'); return; }
+
+  cp.undo.push(JSON.stringify(wfPayload()));
+  let changed = false;
+  cp.busy = true; cp.abort = new AbortController();
+  cpSetStatus('Thinking…');
+  const sel = E.sel && E.sel.kind === 'node' ? (E.wf.nodes.find((n) => n.id === E.sel.id) || {}).name : null;
+  const handle = (ev) => {
+    switch (ev.type) {
+      case 'status': cpSetStatus(ev.text); break;
+      case 'say': cpLine('ai', ev.text); if (ev.last) cpSpeak(ev.text); break;
+      case 'tool': cpLine(ev.ok ? 'tool' : 'error', ev.summary + (ev.ok ? '' : ' — ' + String(ev.detail || '').replace(/^ERROR: /, ''))); cpSetStatus('Working…'); break;
+      case 'workflow': changed = true; cpApply(ev.workflow); break;
+      case 'done':
+        cp.history = ev.history || cp.history;
+        cp.spent += ev.usd || 0;
+        for (const w of ev.warnings || []) cpLine('warn', w);
+        break;
+      case 'error':
+        if (ev.history) cp.history = ev.history;
+        cpLine('error', ev.message);
+        break;
+      default: break;
+    }
+  };
+  try {
+    const r = await fetch('/api/copilot/chat', {
+      method: 'POST', credentials: 'same-origin', signal: cp.abort.signal,
+      headers: { 'content-type': 'application/json', 'x-n8r-csrf': '1' },
+      body: JSON.stringify({ workflowId: E.wf.id, workflow: wfPayload(), history: cp.history, message: text, allowRun: cp.allowRun, selectedNode: sel }),
+    });
+    if (r.status === 401) { location.hash = '#/login'; return; }
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || 'HTTP ' + r.status); }
+    const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        if (line.trim()) handle(JSON.parse(line));
+      }
+    }
+  } catch (e) {
+    cpLine('error', e.name === 'AbortError' ? 'Stopped.' : e.message);
+  } finally {
+    cp.busy = false; cp.abort = null;
+    if (!changed) cp.undo.pop();
+    else { fitView(); toast('Copilot changed the workflow — review it, then Save'); }
+    if (E && E.panel === 'copilot') renderSide();
+  }
+}
+
+function cpMic(input) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const rec = new SR();
+  rec.lang = navigator.language || 'en-US';
+  rec.interimResults = true;
+  rec.onresult = (e) => { input.value = [...e.results].map((r) => r[0].transcript).join(''); };
+  rec.onend = () => { if (input.value.trim()) cpSend(input.value); };
+  rec.onerror = (e) => cpLine('error', 'Microphone: ' + e.error);
+  rec.start();
+  cpLine('tool', '🎤 listening… (stops when you pause)');
+}
+
+function renderCopilot() {
+  const cp = cpState();
+  const info = S.copilotInfo || { enabled: false, label: 'off', settings: {} };
+  const log = h('div', { class: 'cp-log' });
+  E.cpLog = log;
+  if (!cp.log.length) {
+    log.append(h('div', { class: 'cp-examples' },
+      h('div', { class: 'help' }, 'Tell the Copilot what to build or change — it edits the canvas live. Try:'),
+      CP_EXAMPLES.map((x) => h('button', { class: 'cp-example', onclick: () => cpSend(x) }, x)),
+      h('div', { class: 'help' }, 'Quick commands run instantly: run, save, undo, fit, activate, clear.')));
+  }
+  for (const l of cp.log) log.append(cpLineEl(l));
+  const input = h('textarea', {
+    class: 'cp-input', rows: 3, placeholder: 'Ask the Copilot…  (Enter sends, Shift+Enter new line)', value: cp.input,
+    oninput: (e) => { cp.input = e.target.value; },
+    onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); cpSend(input.value); } },
+  });
+  E.cpInput = input;
+  E.cpStatus = h('div', { class: 'cp-status hidden' });
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const mic = info.settings && info.settings.voiceInput && SR
+    ? h('button', { title: 'Speak a request (audio is processed by your browser\'s speech service)', onclick: () => cpMic(input) }, '🎤') : null;
+  const check = (label, key, title) => h('label', { class: 'switch cp-opt', title },
+    h('input', { type: 'checkbox', checked: cp[key], onchange: (e) => { cp[key] = e.target.checked; } }), label);
+  E.sideBody.replaceChildren(...[
+    h('div', { class: 'cp-head' },
+      h('span', { class: 'badge' + (info.enabled ? ' on' : '') }, info.label),
+      cp.spent > 0 ? h('span', { class: 'help' }, `$${cp.spent.toFixed(4)} this session`) : null,
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'small', title: 'Undo the Copilot\'s last change (Ctrl+Z)', disabled: !cp.undo.length, onclick: cpUndo }, '↩ Undo'),
+      h('button', { class: 'small', title: 'Clear the conversation', onclick: cpClear }, '🗑')),
+    !info.enabled ? h('div', { class: 'card help' }, 'The Copilot is off. An admin can turn it on in Settings → AI Copilot.') : null,
+    info.settings && info.settings.backend === 'openai' && !info.settings.shareData
+      ? h('div', { class: 'help' }, 'Cloud model: it sees workflow definitions, never item values or secrets.') : null,
+    log, E.cpStatus,
+    h('div', { class: 'cp-compose' }, input, mic),
+    h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '12px', marginTop: '6px' } },
+      check('Allow test runs', 'allowRun', 'Let the Copilot execute the draft to check its work (real HTTP calls happen)'),
+      check('Speak replies', 'speak', 'Read replies aloud with your browser\'s voice')),
+  ].filter(Boolean));
+  if (cp.busy) cpSetStatus(cp.status);
+  log.scrollTop = log.scrollHeight;
 }
 
 // ------------------------------------------------------------------ executions
@@ -575,6 +801,53 @@ async function credentialsPage() {
 }
 
 // ------------------------------------------------------------------ settings / users / audit
+async function copilotSettingsCard(isAdmin) {
+  const info = await api('GET', '/copilot/settings');
+  S.copilotInfo = info;
+  const st = { ...info.settings };
+  const card = h('div', { class: 'card', style: { maxWidth: '640px' } });
+  if (!isAdmin) {
+    card.append(h('h3', { style: { marginTop: 0 } }, '✨ AI Copilot'), h('div', { class: 'help' }, `Model: ${info.label}. Only admins can change Copilot settings.`));
+    return card;
+  }
+  const inp = (key, ph) => h('input', { value: st[key] || '', placeholder: ph || '', oninput: (e) => { st[key] = e.target.value.trim(); } });
+  const keyIn = h('input', { type: 'password', autocomplete: 'off', placeholder: info.hasKey ? `stored ✓ (${info.keySource}) — leave blank to keep` : 'sk-or-…' });
+  const result = h('div', { class: 'help' });
+  const local = h('div', {}, h('label', {}, 'Ollama URL'), inp('ollamaUrl', 'http://127.0.0.1:11434'),
+    h('label', {}, 'Model (must support tools)'), inp('ollamaModel', 'qwen3:8b'),
+    h('div', { class: 'help' }, 'Runs on your own hardware — nothing leaves your network. Install Ollama, then `ollama pull qwen3:8b`.'));
+  const cloud = h('div', {}, h('label', {}, 'API base URL (OpenAI-compatible)'), inp('apiUrl', 'https://openrouter.ai/api/v1'),
+    h('label', {}, 'Model'), inp('apiModel', 'google/gemini-3.8-flash'),
+    h('label', {}, 'API key (stored encrypted)'), keyIn,
+    h('div', { class: 'help', style: { color: 'var(--err)' } }, 'Cloud models receive workflow definitions. Only use a provider covered by a BAA if workflows or prompts may contain PHI.'));
+  const show = () => { local.classList.toggle('hidden', st.backend !== 'ollama'); cloud.classList.toggle('hidden', st.backend !== 'openai'); };
+  const backend = h('select', { onchange: (e) => { st.backend = e.target.value; show(); } },
+    [['off', 'Off'], ['ollama', 'Local model (Ollama) — recommended for PHI'], ['openai', 'Cloud / OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio…)']]
+      .map(([v, l]) => h('option', { value: v, selected: st.backend === v ? 'selected' : null }, l)));
+  const cb = (key, label, help) => [h('label', { class: 'switch', style: { marginTop: '10px' } },
+    h('input', { type: 'checkbox', checked: !!st[key], onchange: (e) => { st[key] = e.target.checked; } }), label), h('div', { class: 'help' }, help)];
+  card.append(
+    h('h3', { style: { marginTop: 0 } }, '✨ AI Copilot'),
+    h('div', { class: 'help' }, `Currently: ${info.label}`),
+    h('label', {}, 'Model'), backend, local, cloud,
+    ...cb('shareData', 'Let the model see item values from runs', 'Off: it sees only item counts and field names (recommended when workflows carry PHI).'),
+    ...cb('voiceInput', 'Show the 🎤 button', 'Uses the browser\'s speech recognition; Chrome and Edge send the audio to Google/Microsoft.'),
+    h('div', { class: 'row', style: { marginTop: '12px' } },
+      h('button', { class: 'primary', onclick: async () => {
+        try {
+          const r = await api('PUT', '/copilot/settings', { settings: st, apiKey: keyIn.value || null });
+          S.copilotInfo = r; keyIn.value = ''; result.textContent = `Saved. Now: ${r.label}`; toast('Copilot settings saved');
+        } catch (e) { result.textContent = e.message; }
+      } }, 'Save'),
+      h('button', { onclick: async () => { result.textContent = 'Testing…'; const r = await api('POST', '/copilot/test'); result.textContent = (r.ok ? '✓ ' : '✕ ') + r.message; } }, 'Test connection'),
+      info.hasKey && info.keySource && info.keySource.startsWith('n8r') ? h('button', { class: 'danger', onclick: async () => {
+        const r = await api('PUT', '/copilot/settings', { settings: st, clearKey: true }); S.copilotInfo = r; toast('API key removed'); route();
+      } }, 'Remove stored key') : null),
+    result);
+  show();
+  return card;
+}
+
 async function settingsPage() {
   const isAdmin = S.me.role === 'admin';
   const cur = h('input', { type: 'password', autocomplete: 'current-password' });
@@ -586,7 +859,7 @@ async function settingsPage() {
       try { await api('POST', '/auth/password', { currentPassword: cur.value, newPassword: nw.value }); toast('Password changed — please sign in again'); location.hash = '#/login'; }
       catch (e) { toast(e.message, true); }
     } }, 'Change password')));
-  const content = [h('h1', {}, 'Settings'), pwCard];
+  const content = [h('h1', {}, 'Settings'), pwCard, await copilotSettingsCard(isAdmin)];
 
   if (isAdmin) {
     const [users, audit] = await Promise.all([api('GET', '/users'), api('GET', '/audit?limit=200')]);

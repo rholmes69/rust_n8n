@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::copilot;
 use crate::crypto;
 use crate::db::User;
 use crate::engine::{self, RunRequest};
@@ -143,6 +144,9 @@ pub fn router(state: S) -> Router {
         .route("/users", get(list_users).post(create_user))
         .route("/users/{id}/disable", post(disable_user))
         .route("/audit", get(list_audit))
+        .route("/copilot/settings", get(copilot_settings).put(update_copilot_settings))
+        .route("/copilot/test", post(test_copilot))
+        .route("/copilot/chat", post(copilot_chat))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
 
     Router::new()
@@ -574,6 +578,97 @@ async fn delete_credential(State(st): State<S>, auth: AuthUser, Path(id): Path<S
     }
     st.audit(&auth.user.email, "credential.delete", &id, "", auth.ip.as_deref());
     Ok(Json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------------ copilot
+
+fn copilot_info(st: &AppState) -> Value {
+    let s = copilot::Settings::load(st);
+    let key = copilot::api_key(st);
+    let label = copilot::Backend::from_settings(st, &s).map(|b| b.label()).unwrap_or_else(|e| {
+        if s.backend == "off" { "off".into() } else { format!("not ready: {e}") }
+    });
+    json!({
+        "settings": s,
+        "enabled": s.backend != "off",
+        "label": label,
+        "hasKey": key.is_some(),
+        "keySource": key.map(|k| k.1),
+    })
+}
+
+async fn copilot_settings(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
+    Ok(Json(copilot_info(&st)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CopilotSettingsReq {
+    settings: copilot::Settings,
+    /// New API key (stored encrypted). Empty/absent keeps the current one.
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_key: bool,
+}
+
+async fn update_copilot_settings(State(st): State<S>, auth: AuthUser, Json(r): Json<CopilotSettingsReq>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    r.settings.validate().map_err(|e| bad(e.to_string()))?;
+    let before = copilot::Settings::load(&st);
+    r.settings.save(&st)?;
+    let mut detail = format!(
+        "backend={} model={} share_data={} voice_input={}",
+        r.settings.backend,
+        if r.settings.backend == "openai" { &r.settings.api_model } else { &r.settings.ollama_model },
+        r.settings.share_data,
+        r.settings.voice_input
+    );
+    if r.clear_key {
+        copilot::set_api_key(&st, None)?;
+        detail.push_str(" api_key=cleared");
+    } else if let Some(k) = r.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        copilot::set_api_key(&st, Some(k))?;
+        detail.push_str(" api_key=updated");
+    }
+    if before.share_data != r.settings.share_data {
+        detail.push_str(if r.settings.share_data { " (data sharing ENABLED)" } else { " (data sharing disabled)" });
+    }
+    st.audit(&auth.user.email, "copilot.settings.update", "copilot", &detail, auth.ip.as_deref());
+    Ok(Json(copilot_info(&st)))
+}
+
+async fn test_copilot(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
+    auth.require_admin()?;
+    let s = copilot::Settings::load(&st);
+    Ok(Json(match copilot::test_connection(&st, &s).await {
+        Ok(m) => json!({ "ok": true, "message": m }),
+        Err(e) => json!({ "ok": false, "message": format!("{e:#}") }),
+    }))
+}
+
+/// Streams Copilot events as newline-delimited JSON until the request is done.
+async fn copilot_chat(State(st): State<S>, auth: AuthUser, Json(req): Json<copilot::ChatRequest>) -> R<Response> {
+    st.db.get_workflow(&req.workflow_id)?.ok_or_else(not_found)?;
+    if req.message.trim().is_empty() {
+        return Err(bad("message is empty"));
+    }
+    if req.message.chars().count() > 8000 {
+        return Err(bad("message is too long (8000 characters max)"));
+    }
+    if copilot::Settings::load(&st).backend == "off" {
+        return Err(bad("The Copilot is turned off. An admin can turn it on in Settings → AI Copilot."));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
+    let actor = copilot::Actor { email: auth.user.email.clone(), ip: auth.ip.clone() };
+    tokio::spawn(copilot::run(st.clone(), actor, req, tx));
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|v| (Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(format!("{v}\n"))), rx))
+    });
+    Ok((
+        [(header::CONTENT_TYPE, "application/x-ndjson"), (header::CACHE_CONTROL, "no-store"), (header::HeaderName::from_static("x-accel-buffering"), "no")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 // ------------------------------------------------------------------ webhooks

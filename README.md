@@ -17,6 +17,7 @@ cron scheduler and a drag-and-drop browser editor.
 | Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
 | Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time) |
 | Actions | HTTP Request, Edit Fields (Set), If, Merge, Code (sandboxed **Rhai** script), Wait, No-op |
+| ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
 | Storage | Embedded SQLite (WAL) — nothing else to install |
 | Security | Users & roles, Argon2id passwords, lockout, HttpOnly session cookies + CSRF header, **AES-256-GCM encrypted credentials and execution data**, append-only audit log, retention policy, security headers, localhost bind by default |
@@ -76,6 +77,8 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_MAX_CONCURRENT` | `10` | Max simultaneous executions |
 | `N8R_SECURE_COOKIE` | `false` | Set `true` when served over HTTPS |
 | `N8R_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for client IPs in the audit log |
+| `N8R_OLLAMA_URL` | `http://127.0.0.1:11434` | Default Ollama URL for the Copilot |
+| `N8R_COPILOT_API_KEY` / `OPENROUTER_API_KEY` | — | Copilot cloud API key (overrides the stored one) |
 | `RUST_LOG` | `info` | Log level |
 
 ---
@@ -109,6 +112,40 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | No Operation | Pass-through. |
 
 Any node can be **disabled** (it passes its input through).
+
+### ✨ AI Copilot
+
+Click **✨ Copilot** in the editor (or press **Ctrl+Space**) and type what you want:
+
+* *"When a POST arrives at /intake, if body.priority is "high" send it to https://example.org/alerts, otherwise pass it through"*
+* *"Every weekday at 7:00 call https://api.example.org/status and stop if status isn't ok"*
+* *"Add a node after the selected node that stamps the current time"* — "this node" / "it" mean the selected node
+* *"Explain what this workflow does"* · *"Why did the last run fail?"*
+
+A language model plans the change and calls tools (`add_node`, `update_node`, `connect`, `delete_node`,
+`list_credentials`, `get_executions`, `get_execution`, optional `test_run`, …); each step shows up on the
+canvas as it happens. Mistakes come back to the model as errors so it corrects itself (unknown parameter →
+list of valid ones). Everything one request changes is a single **↩ Undo** (or Ctrl+Z); nothing is saved
+until you press **Save**, and the Copilot can't activate or delete workflows.
+
+Quick commands run instantly without a model: `run`, `save`, `undo`, `fit`, `activate`, `deactivate`, `clear`.
+Tick **Allow test runs** to let the Copilot execute the draft to check its own work (real HTTP calls happen),
+and **Speak replies** to hear answers (browser voice).
+
+**Setup (Settings → ✨ AI Copilot, admins):**
+
+| Backend | Notes |
+|---|---|
+| Local — Ollama *(default, recommended for PHI)* | Install [Ollama](https://ollama.com) on the server or a machine on your network, `ollama pull qwen3:8b` (or another tool-calling model), set the URL. Nothing leaves your network. `N8R_OLLAMA_URL` sets the default URL. |
+| Cloud / OpenAI-compatible | OpenRouter by default (`https://openrouter.ai/api/v1`, model `google/gemini-3.8-flash`); also Azure OpenAI, LM Studio, vLLM… The key is stored encrypted, or comes from `N8R_COPILOT_API_KEY` / `OPENROUTER_API_KEY`. Session cost is shown in the panel. |
+| Off | Hides the Copilot's model features. |
+
+**Privacy:** the model sees workflow definitions (node names, parameters, expressions) and credential
+*names* — never secret values. From runs it gets only item counts and field names unless an admin enables
+*Let the model see item values*; error texts are cut before any echoed response body. Every request is in
+the audit log (`copilot.request`: backend, steps, tools, cost — not the prompt), test runs are recorded as
+executions with mode `copilot`, and settings changes are audited. The optional 🎤 button uses the browser's
+speech recognition (Chrome/Edge send audio to Google/Microsoft), so it's off by default.
 
 ### Expressions
 
@@ -167,6 +204,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `GET /api/node-types`, `GET /api/credential-types` | Metadata |
 | `GET/POST /api/users`, `POST /api/users/{id}/disable` | Admin only |
 | `GET /api/audit?limit=&before=` | Admin only |
+| `POST /api/copilot/chat` | Copilot request; streams NDJSON events (`status`, `tool`, `workflow`, `say`, `done`, `error`) |
+| `GET/PUT /api/copilot/settings`, `POST /api/copilot/test` | Copilot settings (PUT/test: admin only) |
 
 ---
 
@@ -218,6 +257,7 @@ src/
   nodes.rs      node definitions (UI schema) and implementations
   expr.rs       {{ expression }} resolver (fast path + sandboxed Rhai)
   scheduler.rs  cron triggers, retention/housekeeping
+  copilot.rs    AI Copilot: model loop (Ollama / OpenAI-compatible), workflow-editing tools, redaction
   db.rs         SQLite schema & queries
   crypto.rs     AES-GCM vault, Argon2 passwords, tokens
 web/            index.html, app.js, style.css (embedded into the binary)

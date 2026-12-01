@@ -99,3 +99,25 @@ svg.edges text { font-size: 11px; fill: var(--muted); }
 
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #111827; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 13px; z-index: 100; max-width: 70vw; }
 .toast.error { background: var(--err); }
+
+/* copilot */
+.side-tabs { margin: -4px 0 12px; }
+.copilot-btn { border-color: #f3b4c4; }
+.cp-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.cp-log { border: 1px solid var(--border); border-radius: 8px; padding: 8px; height: calc(100vh - 380px); min-height: 200px; overflow-y: auto; background: #fafbfc; }
+.cp-line { font-size: 13px; margin: 4px 0; white-space: pre-wrap; word-break: break-word; }
+.cp-user { color: var(--accent); font-weight: 600; margin-top: 10px; }
+.cp-tool { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); }
+.cp-error { color: var(--err); }
+.cp-warn { color: #b45309; font-size: 12px; }
+.cp-example { display: block; width: 100%; text-align: left; font-size: 12px; margin: 6px 0; background: #fff; }
+.cp-example:hover { border-color: var(--accent); }
+.cp-compose { display: flex; gap: 6px; margin-top: 8px; }
+.cp-input { min-height: 60px; font-family: inherit; font-size: 13px; }
+.cp-status { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 6px; }
+.cp-opt { font-size: 12px; color: var(--muted); margin: 0; }
+.spinner { width: 12px; height: 12px; border: 2px solid #d0d4db; border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.cp-head .badge, .cp-head button { white-space: nowrap; }
+.cp-head .help { white-space: nowrap; }
+.cp-head { flex-wrap: wrap; }

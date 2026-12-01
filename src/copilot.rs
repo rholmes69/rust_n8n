@@ -1,0 +1,1162 @@
+//! Copilot: build and fix workflows by chatting. A language model (a local Ollama
+//! model, or any OpenAI-compatible API such as OpenRouter) plans the change and calls
+//! tools that edit the editor's draft workflow; every change is streamed back to the
+//! browser so the canvas updates live. Modelled on RustCut's Copilot.
+//!
+//! PHI: by default the model only sees workflow definitions plus item *counts* and
+//! *field names* from runs, never the item values. Admins can opt in to sharing data
+//! (`shareData`), e.g. for a local model. Secrets are never sent: credentials are
+//! referenced by id/name only.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::sync::mpsc::Sender;
+
+use crate::engine::{self, RunRequest};
+use crate::models::{Connection, Node, Workflow};
+use crate::nodes;
+use crate::AppState;
+
+/// Most model ↔ tool round trips per request.
+pub const MAX_STEPS: usize = 16;
+pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
+pub const DEFAULT_OLLAMA_MODEL: &str = "qwen3:8b";
+pub const DEFAULT_API_URL: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_API_MODEL: &str = "google/gemini-3.8-flash";
+const KEY_SETTING: &str = "copilot_api_key";
+
+// ------------------------------------------------------------------ settings
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    /// "off", "ollama" (local) or "openai" (OpenAI-compatible API, e.g. OpenRouter).
+    pub backend: String,
+    pub ollama_url: String,
+    pub ollama_model: String,
+    pub api_url: String,
+    pub api_model: String,
+    /// Let the model see item values from runs (otherwise only counts and field names).
+    pub share_data: bool,
+    /// Show the 🎤 button (browser speech recognition may send audio to the browser vendor).
+    pub voice_input: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            backend: "ollama".into(),
+            ollama_url: std::env::var("N8R_OLLAMA_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_OLLAMA_URL.into()),
+            ollama_model: DEFAULT_OLLAMA_MODEL.into(),
+            api_url: DEFAULT_API_URL.into(),
+            api_model: DEFAULT_API_MODEL.into(),
+            share_data: false,
+            voice_input: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(state: &AppState) -> Settings {
+        state.db.get_setting("copilot").ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, state: &AppState) -> Result<()> {
+        state.db.set_setting("copilot", &serde_json::to_string(self)?)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !["off", "ollama", "openai"].contains(&self.backend.as_str()) {
+            bail!("backend must be off, ollama or openai");
+        }
+        for u in [&self.ollama_url, &self.api_url] {
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                bail!("URLs must start with http:// or https://");
+            }
+        }
+        if self.ollama_model.trim().is_empty() || self.api_model.trim().is_empty() {
+            bail!("model names can't be empty");
+        }
+        Ok(())
+    }
+}
+
+/// The API key and where it came from: environment first, then the encrypted setting.
+pub fn api_key(state: &AppState) -> Option<(String, &'static str)> {
+    for var in ["N8R_COPILOT_API_KEY", "OPENROUTER_API_KEY"] {
+        if let Ok(k) = std::env::var(var) {
+            if !k.trim().is_empty() {
+                return Some((k.trim().to_string(), if var == "OPENROUTER_API_KEY" { "OPENROUTER_API_KEY environment variable" } else { "N8R_COPILOT_API_KEY environment variable" }));
+            }
+        }
+    }
+    let sealed = state.db.get_setting(KEY_SETTING).ok().flatten()?;
+    state.vault.open(KEY_SETTING, &sealed).ok().map(|k| (k, "n8r settings (encrypted)"))
+}
+
+pub fn set_api_key(state: &AppState, key: Option<&str>) -> Result<()> {
+    match key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => state.db.set_setting(KEY_SETTING, &state.vault.seal(KEY_SETTING, k)?),
+        None => state.db.delete_setting(KEY_SETTING),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Backend {
+    Ollama { url: String, model: String },
+    OpenAi { url: String, key: String, model: String },
+}
+
+impl Backend {
+    pub fn from_settings(state: &AppState, s: &Settings) -> Result<Backend> {
+        match s.backend.as_str() {
+            "ollama" => Ok(Backend::Ollama { url: s.ollama_url.trim_end_matches('/').into(), model: s.ollama_model.clone() }),
+            "openai" => {
+                let (key, _) = api_key(state).ok_or_else(|| anyhow!("No API key for the cloud model. An admin can add one in Settings → AI Copilot, or set OPENROUTER_API_KEY."))?;
+                Ok(Backend::OpenAi { url: s.api_url.trim_end_matches('/').into(), key, model: s.api_model.clone() })
+            }
+            _ => bail!("The Copilot is turned off. An admin can turn it on in Settings → AI Copilot."),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Backend::Ollama { model, .. } => format!("local · {model}"),
+            Backend::OpenAi { model, .. } => format!("cloud · {model}"),
+        }
+    }
+
+    pub fn local(&self) -> bool {
+        matches!(self, Backend::Ollama { .. })
+    }
+}
+
+/// Checks the backend answers and lists a few of its models.
+pub async fn test_connection(state: &AppState, s: &Settings) -> Result<String> {
+    let b = Backend::from_settings(state, s)?;
+    let client = &state.http;
+    match &b {
+        Backend::Ollama { url, model } => {
+            let v: Value = client
+                .get(format!("{url}/api/tags"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .map_err(|e| anyhow!("Ollama isn't reachable at {url} ({e}). Is it running?"))?
+                .json()
+                .await?;
+            let names: Vec<String> = v["models"].as_array().map(|a| a.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect()).unwrap_or_default();
+            let base = model.split(':').next().unwrap_or(model);
+            if names.iter().any(|n| n == model || n.split(':').next() == Some(base) && !model.contains(':')) {
+                Ok(format!("Connected. Model {model} is installed."))
+            } else {
+                bail!("Connected, but {model} isn't installed. Run `ollama pull {model}`. Installed: {}", if names.is_empty() { "none".into() } else { names.join(", ") })
+            }
+        }
+        Backend::OpenAi { url, key, model } => {
+            let r = client.get(format!("{url}/models")).bearer_auth(key).timeout(Duration::from_secs(10)).send().await?;
+            if !r.status().is_success() {
+                bail!("The API answered HTTP {} — check the URL and key.", r.status().as_u16());
+            }
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            let known = v["data"].as_array().map(|a| a.iter().any(|m| m["id"] == model.as_str())).unwrap_or(true);
+            Ok(if known { format!("Connected. Model {model} is available.") } else { format!("Connected, but {model} wasn't in the model list — check the name.") })
+        }
+    }
+}
+
+// ------------------------------------------------------------------ request
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub name: String,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRequest {
+    pub workflow_id: String,
+    pub workflow: Draft,
+    #[serde(default)]
+    pub history: Vec<Value>,
+    pub message: String,
+    #[serde(default)]
+    pub allow_run: bool,
+    #[serde(default)]
+    pub selected_node: Option<String>,
+}
+
+/// Who asked, for the audit log.
+pub struct Actor {
+    pub email: String,
+    pub ip: Option<String>,
+}
+
+// ------------------------------------------------------------------ session (tools)
+
+pub struct Session {
+    pub state: Arc<AppState>,
+    pub wf: Workflow,
+    pub changed: bool,
+    pub allow_run: bool,
+    pub share: bool,
+    pub actor: String,
+}
+
+fn obj(props: Value, req: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": req })
+}
+fn tool(name: &str, desc: &str, params: Value) -> Value {
+    json!({ "type": "function", "function": { "name": name, "description": desc, "parameters": params } })
+}
+
+/// The tools the model may call. `test_run` is only offered when the user allowed runs.
+pub fn tools(allow_run: bool) -> Vec<Value> {
+    let out_desc = "output of the source node: its label (\"true\"/\"false\" for If) or index; default the first";
+    let mut v = vec![
+        tool("get_workflow", "The current draft workflow: nodes (name, type, parameters) and connections.", obj(json!({}), &[])),
+        tool(
+            "list_node_types",
+            "Full parameter reference (kinds, options, defaults, help) for node types.",
+            obj(json!({ "type": { "type": "string", "description": "one node type; default all" } }), &[]),
+        ),
+        tool(
+            "add_node",
+            "Add a node. Give `after` to place it to the right of that node and connect it (from `after_output`).",
+            obj(
+                json!({
+                    "type": { "type": "string", "description": "node type, e.g. httpRequest" },
+                    "name": { "type": "string", "description": "unique display name; default from the type" },
+                    "parameters": { "type": "object", "description": "parameter values by name (see the node reference)" },
+                    "after": { "type": "string", "description": "name of the node to connect from" },
+                    "after_output": { "description": out_desc }
+                }),
+                &["type"],
+            ),
+        ),
+        tool(
+            "update_node",
+            "Change a node: merge `parameters` into its parameters, rename it, or enable/disable it.",
+            obj(
+                json!({
+                    "name": { "type": "string" },
+                    "parameters": { "type": "object" },
+                    "new_name": { "type": "string" },
+                    "disabled": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+        ),
+        tool("delete_node", "Delete a node and its connections.", obj(json!({ "name": { "type": "string" } }), &["name"])),
+        tool(
+            "connect",
+            "Connect two nodes.",
+            obj(
+                json!({
+                    "from": { "type": "string" }, "to": { "type": "string" },
+                    "from_output": { "description": out_desc },
+                    "to_input": { "type": "integer", "description": "input index of the target (Merge has 0 and 1); default 0" }
+                }),
+                &["from", "to"],
+            ),
+        ),
+        tool(
+            "disconnect",
+            "Remove the connection(s) between two nodes.",
+            obj(json!({ "from": { "type": "string" }, "to": { "type": "string" } }), &["from", "to"]),
+        ),
+        tool("rename_workflow", "Rename the workflow.", obj(json!({ "name": { "type": "string" } }), &["name"])),
+        tool("list_credentials", "Stored credentials (id, name, type) that nodes can reference. Secrets are never shown.", obj(json!({}), &[])),
+        tool(
+            "get_executions",
+            "Recent executions of this workflow (status, mode, time, error).",
+            obj(json!({ "limit": { "type": "integer", "description": "default 10" } }), &[]),
+        ),
+        tool(
+            "get_execution",
+            "Per-node result of one execution: item counts, errors and the fields each node produced.",
+            obj(json!({ "id": { "type": "string" } }), &["id"]),
+        ),
+    ];
+    if allow_run {
+        v.push(tool(
+            "test_run",
+            "Execute the current draft once (like the Execute button) and get each node's result. Has real side effects (HTTP calls). Use it when asked to test, or to check a fix.",
+            obj(json!({ "start_node": { "type": "string", "description": "trigger to start from; default the manual trigger" } }), &[]),
+        ));
+    }
+    v
+}
+
+fn param_defs(node_type: &str) -> Vec<Value> {
+    nodes::describe(node_type).and_then(|d| d["parameters"].as_array().cloned()).unwrap_or_default()
+}
+
+/// One line per node type for the system prompt.
+pub fn node_reference() -> String {
+    let mut s = String::new();
+    for d in nodes::descriptions() {
+        let params: Vec<String> = d["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let name = p["name"].as_str().unwrap_or("");
+                match p["kind"].as_str().unwrap_or("") {
+                    "options" => format!("{name}[{}]", p["options"].as_array().map(|o| o.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("|")).unwrap_or_default()),
+                    "fields" => format!("{name}(list of {{name,value}})"),
+                    "boolean" => format!("{name}(bool)"),
+                    "credential" => format!("{name}(credential id{})", p["credentialType"].as_str().map(|t| format!(" of type {t}")).unwrap_or_default()),
+                    "code" => format!("{name}(Rhai script)"),
+                    "json" => format!("{name}(JSON text)"),
+                    "number" => format!("{name}(number)"),
+                    _ => name.to_string(),
+                }
+            })
+            .collect();
+        let outs: Vec<&str> = d["outputs"].as_array().unwrap().iter().filter_map(|o| o.as_str()).collect();
+        s.push_str(&format!(
+            "- {} \"{}\" ({}; inputs {}; outputs {}): {}. Params: {}\n",
+            d["type"].as_str().unwrap(),
+            d["displayName"].as_str().unwrap(),
+            d["group"].as_str().unwrap(),
+            d["inputs"],
+            outs.join("/"),
+            d["description"].as_str().unwrap_or("").trim_end_matches('.'),
+            if params.is_empty() { "none".into() } else { params.join(", ") }
+        ));
+    }
+    s
+}
+
+impl Session {
+    pub fn compact(&self) -> Value {
+        let name_of = |id: &str| self.wf.node(id).map(|n| n.name.clone()).unwrap_or_default();
+        json!({
+            "name": self.wf.name,
+            "active": self.wf.active,
+            "nodes": self.wf.nodes.iter().map(|n| {
+                let mut v = json!({ "name": n.name, "type": n.node_type, "parameters": n.parameters });
+                if n.disabled { v["disabled"] = json!(true); }
+                v
+            }).collect::<Vec<_>>(),
+            "connections": self.wf.connections.iter().map(|c| {
+                let label = nodes::describe(&self.wf.node(&c.source).map(|n| n.node_type.clone()).unwrap_or_default())
+                    .and_then(|d| d["outputs"].get(c.source_output).and_then(|o| o.as_str()).map(String::from))
+                    .unwrap_or_else(|| c.source_output.to_string());
+                json!({ "from": name_of(&c.source), "output": label, "to": name_of(&c.target), "input": c.target_input })
+            }).collect::<Vec<_>>(),
+        })
+    }
+
+    fn find(&self, name: &str) -> Result<usize> {
+        let n = name.trim();
+        if let Some(i) = self.wf.nodes.iter().position(|x| x.name == n) {
+            return Ok(i);
+        }
+        let low = n.to_lowercase();
+        let hits: Vec<usize> = self.wf.nodes.iter().enumerate().filter(|(_, x)| x.name.to_lowercase() == low).map(|(i, _)| i).collect();
+        match hits.as_slice() {
+            [i] => Ok(*i),
+            _ => bail!("no node named '{n}'. Nodes: {}", self.wf.nodes.iter().map(|x| format!("'{}'", x.name)).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    fn unique_name(&self, base: &str) -> String {
+        let names: HashSet<&str> = self.wf.nodes.iter().map(|n| n.name.as_str()).collect();
+        if !names.contains(base) {
+            return base.to_string();
+        }
+        (1..).map(|i| format!("{base} {i}")).find(|c| !names.contains(c.as_str())).unwrap()
+    }
+
+    fn output_index(node_type: &str, out: Option<&Value>) -> Result<usize> {
+        let outs: Vec<String> = nodes::describe(node_type)
+            .and_then(|d| d["outputs"].as_array())
+            .map(|a| a.iter().filter_map(|o| o.as_str().map(String::from)).collect())
+            .unwrap_or_else(|| vec!["main".into()]);
+        let idx = match out {
+            None | Some(Value::Null) => 0,
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
+            Some(Value::String(s)) if s.trim().is_empty() || s == "main" => 0,
+            Some(Value::String(s)) => match s.trim().parse::<usize>() {
+                Ok(i) => i,
+                Err(_) => outs
+                    .iter()
+                    .position(|o| o.eq_ignore_ascii_case(s.trim()))
+                    .ok_or_else(|| anyhow!("{node_type} has no output '{s}'; outputs: {}", outs.join(", ")))?,
+            },
+            Some(other) => bail!("bad output {other}"),
+        };
+        if idx >= outs.len() {
+            bail!("{node_type} has outputs {} (0..{})", outs.join(", "), outs.len() - 1);
+        }
+        Ok(idx)
+    }
+
+    /// Where to put a new node: right of `after` (fanning out by output), clear of others.
+    fn place(&self, after: Option<(usize, usize)>) -> [f64; 2] {
+        let mut p = match after {
+            Some((i, out)) => {
+                let n = &self.wf.nodes[i];
+                let outs = nodes::output_count(&n.node_type) as f64;
+                [n.position[0] + 270.0, n.position[1] + (out as f64 - (outs - 1.0) / 2.0) * 140.0]
+            }
+            None if self.wf.nodes.is_empty() => [120.0, 200.0],
+            None => {
+                let max_x = self.wf.nodes.iter().map(|n| n.position[0]).fold(f64::MIN, f64::max);
+                [max_x + 270.0, 200.0]
+            }
+        };
+        let busy = |p: [f64; 2]| self.wf.nodes.iter().any(|n| (n.position[0] - p[0]).abs() < 210.0 && (n.position[1] - p[1]).abs() < 95.0);
+        let mut tries = 0;
+        while busy(p) && tries < 30 {
+            p[1] += 110.0;
+            tries += 1;
+        }
+        [p[0].round(), p[1].round()]
+    }
+
+    /// Checks parameter names against the node type and fixes common shapes.
+    fn coerce_params(&self, node_type: &str, params: &Map<String, Value>) -> Result<Map<String, Value>> {
+        let defs = param_defs(node_type);
+        let mut out = Map::new();
+        for (k, v) in params {
+            let def = defs.iter().find(|d| d["name"] == k.as_str()).ok_or_else(|| {
+                anyhow!(
+                    "{node_type} has no parameter '{k}'. Valid: {}",
+                    defs.iter().filter_map(|d| d["name"].as_str()).collect::<Vec<_>>().join(", ")
+                )
+            })?;
+            let kind = def["kind"].as_str().unwrap_or("string");
+            let val = match (kind, v) {
+                ("fields", Value::Object(m)) => Value::Array(m.iter().map(|(n, x)| json!({ "name": n, "value": as_text(x) })).collect()),
+                ("fields", Value::Array(a)) => Value::Array(
+                    a.iter()
+                        .map(|f| json!({ "name": f["name"].as_str().unwrap_or(""), "value": as_text(&f["value"]) }))
+                        .collect(),
+                ),
+                ("fields", _) => bail!("'{k}' must be a list of {{name, value}}"),
+                ("boolean", Value::Bool(b)) => Value::Bool(*b),
+                ("boolean", Value::String(s)) => Value::Bool(s.eq_ignore_ascii_case("true")),
+                ("boolean", _) => bail!("'{k}' must be true or false"),
+                ("number", Value::Number(_)) => v.clone(),
+                ("number", Value::String(_)) => v.clone(),
+                ("options", Value::String(s)) => {
+                    let opts: Vec<&str> = def["options"].as_array().map(|o| o.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+                    let hit = opts.iter().find(|o| o.eq_ignore_ascii_case(s)).ok_or_else(|| anyhow!("'{k}' must be one of {}", opts.join(", ")))?;
+                    Value::String(hit.to_string())
+                }
+                ("credential", Value::String(s)) => Value::String(self.resolve_credential(s, def["credentialType"].as_str())?),
+                ("json", Value::String(_)) | ("code", Value::String(_)) | ("string", Value::String(_)) => v.clone(),
+                ("json", other) => Value::String(serde_json::to_string_pretty(other)?),
+                (_, other) => Value::String(as_text(other)),
+            };
+            out.insert(k.clone(), val);
+        }
+        Ok(out)
+    }
+
+    /// Accepts a credential id or name.
+    fn resolve_credential(&self, s: &str, want_type: Option<&str>) -> Result<String> {
+        if s.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let creds = self.state.db.list_credentials()?;
+        let found = creds
+            .iter()
+            .find(|c| c["id"] == s)
+            .or_else(|| creds.iter().find(|c| c["name"].as_str().map(|n| n.eq_ignore_ascii_case(s.trim())).unwrap_or(false)))
+            .ok_or_else(|| anyhow!("no credential '{s}'. Ask the user to create it on the Credentials page (never put secrets in parameters)."))?;
+        if let Some(t) = want_type {
+            if found["type"] != t {
+                bail!("credential '{}' is {}, but this needs {t}", found["name"].as_str().unwrap_or(""), found["type"].as_str().unwrap_or(""));
+            }
+        }
+        Ok(found["id"].as_str().unwrap_or("").to_string())
+    }
+
+    /// Runs one tool. Returns (text for the model, whether the workflow changed).
+    pub async fn call(&mut self, name: &str, a: &Value) -> Result<(String, bool)> {
+        let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
+        match name {
+            "get_workflow" => Ok((self.compact().to_string(), false)),
+            "list_node_types" => {
+                let t = s("type");
+                let list: Vec<&Value> = nodes::descriptions().iter().filter(|d| t.is_empty() || d["type"] == t.as_str()).collect();
+                if list.is_empty() {
+                    bail!("unknown node type '{t}'");
+                }
+                Ok((json!(list).to_string(), false))
+            }
+            "add_node" => {
+                let t = s("type");
+                let desc = nodes::describe(&t).ok_or_else(|| {
+                    anyhow!("unknown node type '{t}'. Types: {}", nodes::descriptions().iter().filter_map(|d| d["type"].as_str()).collect::<Vec<_>>().join(", "))
+                })?;
+                let params = match a.get("parameters") {
+                    Some(Value::Object(m)) => self.coerce_params(&t, m)?,
+                    _ => Map::new(),
+                };
+                let after = match a.get("after").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
+                    Some(n) => {
+                        let i = self.find(n)?;
+                        let out = Self::output_index(&self.wf.nodes[i].node_type, a.get("after_output"))?;
+                        if desc["inputs"].as_u64().unwrap_or(1) == 0 {
+                            bail!("{t} is a trigger and can't have an input; add it without `after`");
+                        }
+                        Some((i, out))
+                    }
+                    None => None,
+                };
+                let wanted = s("name");
+                let name = self.unique_name(if wanted.is_empty() { desc["displayName"].as_str().unwrap() } else { &wanted });
+                let node = Node {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: name.clone(),
+                    node_type: t.clone(),
+                    position: self.place(after),
+                    parameters: params,
+                    disabled: false,
+                };
+                let id = node.id.clone();
+                self.wf.nodes.push(node);
+                let mut msg = format!("added '{name}' ({t})");
+                if let Some((i, out)) = after {
+                    let src = self.wf.nodes[i].id.clone();
+                    self.wf.connections.push(Connection { source: src, source_output: out, target: id, target_input: 0 });
+                    msg.push_str(&format!(", connected from '{}'", self.wf.nodes[i].name));
+                }
+                Ok((msg, true))
+            }
+            "update_node" => {
+                let i = self.find(&s("name"))?;
+                let t = self.wf.nodes[i].node_type.clone();
+                let mut done = vec![];
+                if let Some(Value::Object(m)) = a.get("parameters") {
+                    let p = self.coerce_params(&t, m)?;
+                    let keys: Vec<String> = p.keys().cloned().collect();
+                    self.wf.nodes[i].parameters.extend(p);
+                    done.push(format!("set {}", keys.join(", ")));
+                }
+                let nn = s("new_name");
+                if !nn.is_empty() && nn != self.wf.nodes[i].name {
+                    if self.wf.nodes.iter().any(|n| n.name == nn) {
+                        bail!("a node named '{nn}' already exists");
+                    }
+                    self.wf.nodes[i].name = nn.clone();
+                    done.push(format!("renamed to '{nn}'"));
+                }
+                if let Some(d) = a.get("disabled").and_then(|v| v.as_bool()) {
+                    self.wf.nodes[i].disabled = d;
+                    done.push(if d { "disabled".into() } else { "enabled".into() });
+                }
+                if done.is_empty() {
+                    bail!("nothing to change: give parameters, new_name or disabled");
+                }
+                Ok((format!("'{}': {}", self.wf.nodes[i].name, done.join("; ")), true))
+            }
+            "delete_node" => {
+                let i = self.find(&s("name"))?;
+                let n = self.wf.nodes.remove(i);
+                self.wf.connections.retain(|c| c.source != n.id && c.target != n.id);
+                Ok((format!("deleted '{}'", n.name), true))
+            }
+            "connect" => {
+                let (f, t) = (self.find(&s("from"))?, self.find(&s("to"))?);
+                if f == t {
+                    bail!("a node can't connect to itself");
+                }
+                let out = Self::output_index(&self.wf.nodes[f].node_type, a.get("from_output"))?;
+                let inputs = nodes::describe(&self.wf.nodes[t].node_type).and_then(|d| d["inputs"].as_u64()).unwrap_or(1) as usize;
+                let input = a.get("to_input").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if inputs == 0 {
+                    bail!("'{}' is a trigger and has no inputs", self.wf.nodes[t].name);
+                }
+                if input >= inputs {
+                    bail!("'{}' has {inputs} input(s)", self.wf.nodes[t].name);
+                }
+                let c = Connection { source: self.wf.nodes[f].id.clone(), source_output: out, target: self.wf.nodes[t].id.clone(), target_input: input };
+                if self.wf.connections.contains(&c) {
+                    return Ok(("already connected".into(), false));
+                }
+                self.wf.connections.push(c);
+                Ok((format!("connected '{}' → '{}'", self.wf.nodes[f].name, self.wf.nodes[t].name), true))
+            }
+            "disconnect" => {
+                let (f, t) = (self.wf.nodes[self.find(&s("from"))?].id.clone(), self.wf.nodes[self.find(&s("to"))?].id.clone());
+                let before = self.wf.connections.len();
+                self.wf.connections.retain(|c| !(c.source == f && c.target == t));
+                let n = before - self.wf.connections.len();
+                if n == 0 {
+                    bail!("those nodes aren't connected");
+                }
+                Ok((format!("removed {n} connection(s)"), true))
+            }
+            "rename_workflow" => {
+                let n = s("name");
+                if n.is_empty() {
+                    bail!("name can't be empty");
+                }
+                self.wf.name = n.clone();
+                Ok((format!("workflow renamed to '{n}'"), true))
+            }
+            "list_credentials" => {
+                let list: Vec<Value> = self.state.db.list_credentials()?.into_iter().map(|c| json!({ "id": c["id"], "name": c["name"], "type": c["type"] })).collect();
+                Ok((if list.is_empty() { "no credentials stored".into() } else { json!(list).to_string() }, false))
+            }
+            "get_executions" => {
+                let limit = a["limit"].as_i64().unwrap_or(10).clamp(1, 50);
+                let list: Vec<Value> = self
+                    .state
+                    .db
+                    .list_executions(Some(&self.wf.id), limit)?
+                    .into_iter()
+                    .map(|e| {
+                        json!({ "id": e["id"], "status": e["status"], "mode": e["mode"], "startedAt": e["startedAt"],
+                                "error": e["error"].as_str().map(|x| redact(x, self.share)) })
+                    })
+                    .collect();
+                Ok((if list.is_empty() { "no executions yet".into() } else { json!(list).to_string() }, false))
+            }
+            "get_execution" => {
+                let id = s("id");
+                let (meta, data) = self.state.db.get_execution(&id)?.ok_or_else(|| anyhow!("no execution '{id}'"))?;
+                if meta["workflowId"] != self.wf.id.as_str() {
+                    bail!("execution '{id}' belongs to another workflow");
+                }
+                self.state.audit(&self.actor, "execution.view", &id, "via copilot", None);
+                let runs: Value = match data {
+                    Some(sealed) => serde_json::from_str(&self.state.vault.open(&id, &sealed)?)?,
+                    None => Value::Null,
+                };
+                Ok((
+                    json!({
+                        "status": meta["status"], "mode": meta["mode"], "startedAt": meta["startedAt"],
+                        "error": meta["error"].as_str().map(|x| redact(x, self.share)),
+                        "nodes": if runs.is_null() { json!("execution data was not saved") } else { summarize(&runs, self.share) },
+                    })
+                    .to_string(),
+                    false,
+                ))
+            }
+            "test_run" => {
+                if !self.allow_run {
+                    bail!("test runs are not allowed in this chat; ask the user to tick 'Allow test runs' or press Execute");
+                }
+                self.wf.validate().map_err(|e| anyhow!("the workflow is invalid: {e}"))?;
+                let start = match s("start_node") {
+                    x if x.is_empty() => None,
+                    x => Some(self.wf.nodes[self.find(&x)?].id.clone()),
+                };
+                let req = RunRequest { workflow: self.wf.clone(), mode: "copilot".into(), start_node: start, trigger_items: None };
+                let res = engine::run_and_record(&self.state, req, &self.actor).await;
+                let runs = serde_json::to_value(&res.node_runs)?;
+                Ok((
+                    json!({
+                        "status": res.status, "executionId": res.execution_id,
+                        "error": res.error.as_deref().map(|x| redact(x, self.share)),
+                        "nodes": summarize(&runs, self.share),
+                    })
+                    .to_string(),
+                    false,
+                ))
+            }
+            other => bail!("unknown tool '{other}'"),
+        }
+    }
+
+    /// Problems worth mentioning after an edit.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = vec![];
+        if let Err(e) = self.wf.validate() {
+            w.push(e);
+        }
+        for n in &self.wf.nodes {
+            let has_input = self.wf.connections.iter().any(|c| c.target == n.id);
+            if !nodes::is_trigger(&n.node_type) && !has_input {
+                w.push(format!("'{}' has no incoming connection, so it never runs", n.name));
+            }
+        }
+        if !self.wf.nodes.iter().any(|n| nodes::is_trigger(&n.node_type)) && !self.wf.nodes.is_empty() {
+            w.push("the workflow has no trigger".into());
+        }
+        w
+    }
+}
+
+fn as_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Without data sharing, error texts are cut before anything that may echo a
+/// response body (the HTTP node writes "HTTP 404 — <body>").
+pub fn redact(err: &str, share: bool) -> String {
+    let e = if share { err.to_string() } else { err.split(" — ").next().unwrap_or(err).to_string() };
+    e.chars().take(if share { 1500 } else { 300 }).collect()
+}
+
+/// Per-node run summary for the model. Values only when sharing is on.
+pub fn summarize(runs: &Value, share: bool) -> Value {
+    let list = runs.as_array().cloned().unwrap_or_default();
+    Value::Array(
+        list.iter()
+            .map(|r| {
+                let outputs = r["outputs"].as_array().cloned().unwrap_or_default();
+                let mut v = json!({
+                    "node": r["nodeName"],
+                    "items": outputs.iter().map(|o| o.as_array().map(|a| a.len()).unwrap_or(0)).collect::<Vec<_>>(),
+                });
+                if let Some(e) = r["error"].as_str() {
+                    v["error"] = json!(redact(e, share));
+                }
+                let first = outputs.iter().find_map(|o| o.as_array().and_then(|a| a.first()).cloned());
+                if let Some(item) = first {
+                    if share {
+                        let mut t = item.to_string();
+                        if t.len() > 1500 {
+                            let mut cut = 1500;
+                            while !t.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            t.truncate(cut);
+                            t.push('…');
+                        }
+                        v["firstItem"] = json!(t);
+                    } else {
+                        v["fields"] = json!(field_paths(&item, "", 2));
+                    }
+                }
+                v
+            })
+            .collect(),
+    )
+}
+
+/// Field names (dotted, a couple of levels deep) — structure without values.
+fn field_paths(v: &Value, prefix: &str, depth: usize) -> Vec<String> {
+    let mut out = vec![];
+    if let Value::Object(m) = v {
+        for (k, x) in m.iter().take(40) {
+            let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            match x {
+                Value::Object(_) if depth > 0 => out.extend(field_paths(x, &p, depth - 1)),
+                Value::Array(_) => out.push(format!("{p}[]")),
+                _ => out.push(p),
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ prompt
+
+pub fn system_prompt(s: &Session, selected: Option<&str>) -> String {
+    format!(
+        "You are the Copilot inside n8r, an n8n-style workflow automation tool. The user asks you to build, change, \
+explain or debug the workflow open in the editor. Carry out changes by calling tools, then answer in one or two short \
+sentences saying what you did (it may be read aloud: no markdown, no ids). If the request is a question, answer it briefly.\n\
+Rules:\n\
+- Act, don't ask, when the intent is clear. Ask a short question only when it is genuinely ambiguous.\n\
+- 'this node', 'it', 'the selected node' mean the selected node.\n\
+- Refer to nodes by name. Every workflow needs a trigger: manualTrigger for testing, webhook or schedule to run on its own. \
+  Build left to right with add_node(after=...). An If node routes items to its 'true' or 'false' output.\n\
+- Never put passwords, API keys or tokens into parameters. Use a credential (list_credentials); if none fits, tell the \
+  user to create one on the Credentials page. Webhooks use authentication headerAuth with an httpHeaderAuth credential \
+  unless the user explicitly wants none.\n\
+- Parameters accept expressions: {{{{ $json.field }}}}, {{{{ $json[\"a b\"] }}}}, {{{{ $node[\"Node Name\"].json.field }}}}, \
+  {{{{ $json.qty * 2 }}}}, {{{{ \"Hi \" + $json.name }}}}, {{{{ $now }}}}, {{{{ $today }}}}, {{{{ $itemIndex }}}}. \
+  The webhook item looks like {{headers, query, body, method, path}}, so posted JSON is $json.body.x.\n\
+- Code nodes run Rhai, not JavaScript: `items` is an array of object maps. Modify by index \
+  (`for i in 0..items.len() {{ items[i].total = items[i].qty * 2; }}`) because loop variables are copies; object map \
+  literals are `#{{a: 1}}`; build arrays with `let out = []; out.push(x);`; a missing property is `()`; the last \
+  expression (an array) is the result.\n\
+- Schedule cron has 6 fields: sec min hour day month weekday, e.g. \"0 0 8 * * Mon-Fri\".\n\
+- Your edits change the editor's draft; the user saves with Save. You can't save, activate or delete the workflow.\n\
+- To debug, read get_executions / get_execution{run}. Run results show item counts and field names{data}.\n\n\
+Node types:\n{refs}\n\
+Current workflow ({active}):\n{wf}\n{sel}",
+        run = if s.allow_run { ", or call test_run" } else { " (test runs are off; the user can press Execute)" },
+        data = if s.share { " and the first item's values" } else { ", not values (patient data stays private)" },
+        refs = node_reference(),
+        active = if s.wf.active { "ACTIVE — saved changes go live" } else { "inactive" },
+        wf = s.compact(),
+        sel = selected.map(|n| format!("Selected node: '{n}'.")).unwrap_or_else(|| "No node selected.".into()),
+    )
+}
+
+// ------------------------------------------------------------------ model calls
+
+type Call = (String, String, Value);
+
+/// One model turn: the assistant message (as it goes back into the history), its tool calls and the cost.
+async fn ask(http: &reqwest::Client, backend: &Backend, messages: Vec<Value>, tools: &[Value]) -> Result<(Value, Vec<Call>, f64)> {
+    match backend {
+        Backend::OpenAi { url, key, model } => {
+            let body = json!({ "model": model, "messages": messages, "tools": tools, "temperature": 0.2, "usage": { "include": true } });
+            let r = http
+                .post(format!("{url}/chat/completions"))
+                .bearer_auth(key)
+                .header("X-Title", "n8r Copilot")
+                .timeout(Duration::from_secs(180))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| anyhow!("the model API isn't reachable ({e})"))?;
+            let status = r.status();
+            let text = r.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let msg = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v["error"]["message"].as_str().map(String::from))
+                    .unwrap_or_else(|| text.chars().take(300).collect());
+                bail!(match status.as_u16() {
+                    401 | 403 => format!("the API key was rejected ({msg})"),
+                    402 => format!("the API account is out of credit ({msg})"),
+                    429 => format!("rate limited by the model API — try again shortly ({msg})"),
+                    c => format!("model API HTTP {c}: {msg}"),
+                });
+            }
+            let v: Value = serde_json::from_str(&text).context("the model API returned unreadable JSON")?;
+            if let Some(e) = v["error"]["message"].as_str() {
+                bail!("model API error: {e}");
+            }
+            let mut msg = v["choices"][0]["message"].clone();
+            if msg.is_null() {
+                bail!("the model returned no message");
+            }
+            let cost = v["usage"]["cost"].as_f64().unwrap_or(0.0);
+            let calls: Vec<Call> = msg["tool_calls"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|c| {
+                            let args = match &c["function"]["arguments"] {
+                                Value::String(s) if s.trim().is_empty() => json!({}),
+                                Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                                v => v.clone(),
+                            };
+                            (c["id"].as_str().unwrap_or("").to_string(), c["function"]["name"].as_str().unwrap_or("").to_string(), args)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Keep only what the API accepts back in the history.
+            let content = msg["content"].clone();
+            let tool_calls = msg["tool_calls"].take();
+            let mut m = json!({ "role": "assistant", "content": if content.is_null() { json!("") } else { content } });
+            if tool_calls.as_array().is_some_and(|a| !a.is_empty()) {
+                m["tool_calls"] = tool_calls;
+            }
+            Ok((m, calls, cost))
+        }
+        Backend::Ollama { url, model } => {
+            let mut body = json!({
+                "model": model, "messages": messages, "tools": tools, "stream": false, "think": false,
+                "options": { "num_ctx": 16384, "temperature": 0.2 },
+            });
+            for attempt in 0..2 {
+                let r = http
+                    .post(format!("{url}/api/chat"))
+                    .timeout(Duration::from_secs(300))
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| anyhow!("Ollama isn't reachable at {url} ({e}). Start Ollama, or ask an admin to switch the Copilot to another model."))?;
+                let status = r.status();
+                let text = r.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    if text.contains("does not support thinking") && attempt == 0 {
+                        body.as_object_mut().unwrap().remove("think");
+                        continue;
+                    }
+                    if text.contains("does not support tools") {
+                        bail!("the local model `{model}` can't use tools — pick qwen3 (or another tool-capable model) in Settings → AI Copilot");
+                    }
+                    if text.contains("not found") {
+                        bail!("the local model `{model}` isn't installed — run `ollama pull {model}`");
+                    }
+                    bail!("Ollama: HTTP {}: {}", status.as_u16(), text.chars().take(300).collect::<String>());
+                }
+                let v: Value = serde_json::from_str(&text).context("Ollama returned unreadable JSON")?;
+                let msg = v["message"].clone();
+                let calls = msg["tool_calls"]
+                    .as_array()
+                    .map(|a| a.iter().map(|c| (String::new(), c["function"]["name"].as_str().unwrap_or("").to_string(), c["function"]["arguments"].clone())).collect())
+                    .unwrap_or_default();
+                return Ok((msg, calls, 0.0));
+            }
+            unreachable!()
+        }
+    }
+}
+
+/// Drops `<think>` blocks some local models emit and tidies whitespace.
+pub fn clean(s: &str) -> String {
+    let mut out = s.to_string();
+    while let (Some(a), Some(b)) = (out.find("<think>"), out.find("</think>")) {
+        if b < a {
+            break;
+        }
+        out.replace_range(a..b + "</think>".len(), "");
+    }
+    out.trim().to_string()
+}
+
+/// Keeps the last ~40 messages, starting at a user message so tool replies keep their calls.
+pub fn trim_history(history: &mut Vec<Value>) {
+    if history.len() > 40 {
+        let cut = history.iter().enumerate().skip(history.len() - 40).find(|(_, m)| m["role"] == "user").map(|(i, _)| i).unwrap_or(history.len());
+        history.drain(..cut);
+    }
+}
+
+/// A short, human-readable description of a tool call for the chat log.
+fn describe(name: &str, a: &Value) -> String {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    match name {
+        "add_node" => format!("➕ add {} {}", s("type"), if s("name").is_empty() { String::new() } else { format!("'{}'", s("name")) }),
+        "update_node" => format!("✏️ update '{}'", s("name")),
+        "delete_node" => format!("🗑 delete '{}'", s("name")),
+        "connect" => format!("🔗 connect '{}' → '{}'", s("from"), s("to")),
+        "disconnect" => format!("✂️ disconnect '{}' → '{}'", s("from"), s("to")),
+        "rename_workflow" => format!("✏️ rename workflow to '{}'", s("name")),
+        "test_run" => "▶ test run".into(),
+        "get_workflow" => "👀 read workflow".into(),
+        "list_node_types" => "📖 node reference".into(),
+        "list_credentials" => "🔑 list credentials".into(),
+        "get_executions" => "📜 recent executions".into(),
+        "get_execution" => "🔍 inspect execution".into(),
+        other => other.to_string(),
+    }
+}
+
+// ------------------------------------------------------------------ the loop
+
+async fn emit(tx: &Sender<Value>, v: Value) -> bool {
+    tx.send(v).await.is_ok()
+}
+
+/// Runs one Copilot request, streaming events to `tx` until done. Stops early when the
+/// browser goes away (the receiver is dropped).
+pub async fn run(state: Arc<AppState>, actor: Actor, req: ChatRequest, tx: Sender<Value>) {
+    let settings = Settings::load(&state);
+    let backend = match Backend::from_settings(&state, &settings) {
+        Ok(b) => b,
+        Err(e) => {
+            emit(&tx, json!({ "type": "error", "message": e.to_string() })).await;
+            return;
+        }
+    };
+    let saved = match state.db.get_workflow(&req.workflow_id) {
+        Ok(Some(w)) => w,
+        _ => {
+            emit(&tx, json!({ "type": "error", "message": "workflow not found" })).await;
+            return;
+        }
+    };
+    let wf = Workflow {
+        id: saved.id.clone(),
+        name: req.workflow.name,
+        active: saved.active,
+        nodes: req.workflow.nodes,
+        connections: req.workflow.connections,
+        created_at: saved.created_at,
+        updated_at: saved.updated_at,
+    };
+    let actor_label = format!("copilot via {}", actor.email);
+    let mut session = Session { state: state.clone(), wf, changed: false, allow_run: req.allow_run, share: settings.share_data, actor: actor_label };
+    let tools = tools(req.allow_run);
+    let mut history = req.history;
+    history.retain(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool")));
+    trim_history(&mut history);
+    history.push(json!({ "role": "user", "content": req.message }));
+
+    emit(&tx, json!({ "type": "status", "text": format!("Thinking ({})…", backend.label()) })).await;
+    let max_result = if backend.local() { 8_000 } else { 24_000 };
+    let mut usd = 0.0;
+    let mut steps = 0;
+    let mut tool_count = 0;
+    let mut reply = String::new();
+    let mut failure: Option<String> = None;
+
+    'outer: loop {
+        if steps >= MAX_STEPS {
+            reply = "I stopped after too many steps — tell me what's left and I'll continue.".into();
+            emit(&tx, json!({ "type": "say", "text": reply, "last": true })).await;
+            break;
+        }
+        steps += 1;
+        if tx.is_closed() {
+            break;
+        }
+        let mut messages = vec![json!({ "role": "system", "content": system_prompt(&session, req.selected_node.as_deref()) })];
+        messages.extend(history.iter().cloned());
+        let (msg, calls, cost) = match ask(&state.http, &backend, messages, &tools).await {
+            Ok(x) => x,
+            Err(e) => {
+                failure = Some(format!("{e:#}"));
+                break;
+            }
+        };
+        usd += cost;
+        let text = clean(msg["content"].as_str().unwrap_or(""));
+        history.push(msg);
+        if calls.is_empty() {
+            reply = if text.is_empty() { "Done.".into() } else { text };
+            emit(&tx, json!({ "type": "say", "text": reply, "last": true })).await;
+            break;
+        }
+        if !text.is_empty() && !emit(&tx, json!({ "type": "say", "text": text, "last": false })).await {
+            break;
+        }
+        for (id, name, args) in calls {
+            tool_count += 1;
+            let label = describe(&name, &args);
+            let (mut content, ok) = match session.call(&name, &args).await {
+                Ok((text, changed)) => {
+                    if changed {
+                        session.changed = true;
+                        let draft = json!({ "name": session.wf.name, "nodes": session.wf.nodes, "connections": session.wf.connections });
+                        if !emit(&tx, json!({ "type": "workflow", "workflow": draft })).await {
+                            break 'outer;
+                        }
+                    }
+                    (text, true)
+                }
+                Err(e) => (format!("ERROR: {e:#}"), false),
+            };
+            if !emit(&tx, json!({ "type": "tool", "name": name, "summary": label, "ok": ok, "detail": if ok { Value::Null } else { json!(content) } })).await {
+                break 'outer;
+            }
+            if content.len() > max_result {
+                let mut cut = max_result;
+                while !content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                content.truncate(cut);
+                content.push_str("\n…(truncated)");
+            }
+            history.push(match backend {
+                Backend::OpenAi { .. } => json!({ "role": "tool", "tool_call_id": id, "content": content }),
+                Backend::Ollama { .. } => json!({ "role": "tool", "tool_name": name, "content": content }),
+            });
+        }
+    }
+
+    state.audit(
+        &actor.email,
+        "copilot.request",
+        &session.wf.id,
+        &format!(
+            "backend={} steps={steps} tools={tool_count} changed={} usd={usd:.4}{}",
+            backend.label(),
+            session.changed,
+            if failure.is_some() { " failed" } else { "" }
+        ),
+        actor.ip.as_deref(),
+    );
+    match failure {
+        Some(e) => {
+            emit(&tx, json!({ "type": "error", "message": e, "history": history, "changed": session.changed })).await;
+        }
+        None => {
+            emit(
+                &tx,
+                json!({ "type": "done", "reply": reply, "history": history, "usd": usd, "changed": session.changed,
+                        "warnings": if session.changed { session.warnings() } else { vec![] } }),
+            )
+            .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Session {
+        let state = Arc::new(crate::test_state());
+        let wf = Workflow { id: "w1".into(), name: "T".into(), active: false, nodes: vec![], connections: vec![], created_at: String::new(), updated_at: String::new() };
+        Session { state, wf, changed: false, allow_run: true, share: false, actor: "test".into() }
+    }
+
+    #[tokio::test]
+    async fn builds_a_workflow_with_tools() {
+        let mut s = session();
+        s.call("add_node", &json!({ "type": "manualTrigger", "name": "Start" })).await.unwrap();
+        s.call("add_node", &json!({ "type": "if", "name": "Check", "after": "start",
+            "parameters": { "value1": "{{ $json.n }}", "operation": "GT", "value2": "5" } })).await.unwrap();
+        s.call("add_node", &json!({ "type": "set", "name": "Big", "after": "Check", "after_output": "true",
+            "parameters": { "fields": { "size": "big" }, "keepOnlySet": "true" } })).await.unwrap();
+        s.call("add_node", &json!({ "type": "noOp", "name": "Small", "after": "Check", "after_output": 1 })).await.unwrap();
+        assert_eq!(s.wf.nodes.len(), 4);
+        assert_eq!(s.wf.connections.len(), 3);
+        let big = &s.wf.nodes[2];
+        assert_eq!(big.parameters["fields"], json!([{ "name": "size", "value": "big" }]));
+        assert_eq!(big.parameters["keepOnlySet"], json!(true));
+        assert_eq!(s.wf.nodes[1].parameters["operation"], json!("gt"));
+        // true/false branches are fanned out, not stacked
+        assert_ne!(s.wf.nodes[2].position, s.wf.nodes[3].position);
+        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+        let c = s.compact();
+        assert_eq!(c["connections"][1]["output"], "true");
+
+        // errors are informative
+        let e = s.call("update_node", &json!({ "name": "Big", "parameters": { "nope": 1 } })).await.unwrap_err().to_string();
+        assert!(e.contains("Valid: fields, keepOnlySet"), "{e}");
+        assert!(s.call("add_node", &json!({ "type": "webhook", "after": "Start" })).await.is_err());
+        assert!(s.call("connect", &json!({ "from": "Check", "to": "Big", "from_output": "maybe" })).await.is_err());
+
+        s.call("delete_node", &json!({ "name": "Small" })).await.unwrap();
+        assert_eq!(s.wf.connections.len(), 2);
+
+        // test_run executes the draft; values stay private without sharing
+        s.call("update_node", &json!({ "name": "Start", "parameters": { "testData": [{ "n": 9, "ssn": "123-45-6789" }] } })).await.unwrap();
+        s.state.db.save_workflow(&mut s.wf.clone()).unwrap();
+        let (out, _) = s.call("test_run", &json!({})).await.unwrap();
+        assert!(out.contains("\"status\":\"success\""), "{out}");
+        assert!(!out.contains("123-45-6789"), "{out}");
+        assert!(out.contains("ssn"), "field names are shared: {out}");
+    }
+
+    #[tokio::test]
+    async fn credentials_by_name_and_no_secrets() {
+        let mut s = session();
+        let (n, ct) = s.state.vault.encrypt("c1", br#"{"name":"X-Key","value":"topsecret"}"#).unwrap();
+        s.state.db.insert_credential("c1", "Hook key", "httpHeaderAuth", &n, &ct).unwrap();
+        s.call("add_node", &json!({ "type": "webhook", "parameters": { "path": "x", "credentialId": "hook key" } })).await.unwrap();
+        assert_eq!(s.wf.nodes[0].parameters["credentialId"], "c1");
+        let (list, _) = s.call("list_credentials", &json!({})).await.unwrap();
+        assert!(list.contains("Hook key") && !list.contains("topsecret"));
+    }
+
+    #[test]
+    fn redaction_and_history() {
+        assert_eq!(redact("Fetch: HTTP 500 — {\"patient\":\"Ann\"}", false), "Fetch: HTTP 500");
+        assert!(redact("HTTP 500 — body", true).contains("body"));
+        let mut h: Vec<Value> = (0..50).map(|i| json!({ "role": if i % 3 == 0 { "user" } else { "tool" }, "content": i })).collect();
+        trim_history(&mut h);
+        assert!(h.len() <= 40 && h[0]["role"] == "user");
+        assert_eq!(clean("<think>hmm</think> Done."), "Done.");
+        assert!(node_reference().contains("httpRequest"));
+        assert!(tools(false).iter().all(|t| t["function"]["name"] != "test_run"));
+        for t in tools(true) {
+            assert_eq!(t["function"]["parameters"]["type"], "object");
+        }
+    }
+}

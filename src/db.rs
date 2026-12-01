@@ -74,6 +74,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
     ip TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 -- The audit log is append-only from the application's point of view.
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
@@ -386,6 +391,25 @@ impl Db {
 
     pub fn delete_credential(&self, id: &str) -> Result<bool> {
         Ok(self.c().execute("DELETE FROM credentials WHERE id=?1", [id])? > 0)
+    }
+
+    // ------------------------------------------------------------ settings
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.c().query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO settings (key,value,updated_at) VALUES (?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            params![key, value, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.c().execute("DELETE FROM settings WHERE key=?1", [key])?;
+        Ok(())
     }
 
     // ------------------------------------------------------------ audit
