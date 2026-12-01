@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::auth;
 use crate::copilot;
 use crate::crypto;
 use crate::db::User;
@@ -109,6 +110,15 @@ impl FromRequestParts<S> for AuthUser {
             return Err(ApiError(StatusCode::FORBIDDEN, "missing CSRF header".into()));
         }
         let user = state.db.session_user(&crypto::sha256_hex(&token))?.ok_or_else(unauth)?;
+        // Policy: local accounts must enrol in MFA before doing anything else.
+        if state.config.require_mfa && user.auth_source == "local" && !user.mfa_enabled {
+            // (inside the nested /api router the prefix is already stripped)
+            let p = parts.uri.path().trim_start_matches("/api");
+            let allowed = ["/auth/me", "/auth/logout", "/auth/password", "/auth/mfa/setup", "/auth/mfa/enable"];
+            if !allowed.contains(&p) {
+                return Err(ApiError(StatusCode::FORBIDDEN, "mfa_enrollment_required: set up two-factor authentication in Settings first".into()));
+            }
+        }
         Ok(AuthUser { user, ip: client_ip(parts, state.config.trust_proxy) })
     }
 }
@@ -131,6 +141,13 @@ pub fn router(state: S) -> Router {
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
         .route("/auth/password", post(change_password))
+        .route("/auth/mfa/verify", post(mfa_verify))
+        .route("/auth/mfa/setup", post(mfa_setup))
+        .route("/auth/mfa/enable", post(mfa_enable))
+        .route("/auth/mfa/disable", post(mfa_disable))
+        .route("/auth/oidc/login", get(oidc_login))
+        .route("/auth/oidc/callback", get(oidc_callback))
+        .route("/users/{id}/reset-mfa", post(reset_user_mfa))
         .route("/node-types", get(node_types))
         .route("/credential-types", get(credential_types))
         .route("/workflows", get(list_workflows).post(create_workflow))
@@ -216,7 +233,11 @@ fn start_session(state: &AppState, user: &User, return_token: bool) -> R<Respons
 }
 
 async fn setup_status(State(st): State<S>) -> R<Json<Value>> {
-    Ok(Json(json!({ "needsSetup": st.db.user_count()? == 0 })))
+    Ok(Json(json!({
+        "needsSetup": st.db.user_count()? == 0,
+        "sso": st.oidc.as_ref().map(|o| json!({ "label": o.label })),
+        "requireMfa": st.config.require_mfa,
+    })))
 }
 
 async fn setup(State(st): State<S>, ClientIp(ip): ClientIp, Json(c): Json<Credentials>) -> R<Response> {
@@ -266,8 +287,232 @@ async fn login(State(st): State<S>, ClientIp(ip): ClientIp, Json(c): Json<Creden
     }
     let user = user.unwrap();
     st.login_failures.lock().unwrap_or_else(|p| p.into_inner()).remove(&email);
+    if user.mfa_enabled {
+        let token = st.mfa_pending.insert(format!("{}|{}", user.id, c.return_token));
+        st.audit(&user.email, "auth.login.password_ok", &user.id, "waiting for MFA code", ip.as_deref());
+        return Ok(Json(json!({ "mfaRequired": true, "mfaToken": token })).into_response());
+    }
     st.audit(&user.email, "auth.login", &user.id, "", ip.as_deref());
     start_session(&st, &user, c.return_token)
+}
+
+// ------------------------------------------------------------------ MFA
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MfaVerify {
+    mfa_token: String,
+    code: String,
+}
+
+/// Second step of a login: a TOTP code or a one-time recovery code.
+async fn mfa_verify(State(st): State<S>, ClientIp(ip): ClientIp, Json(m): Json<MfaVerify>) -> R<Response> {
+    let pending = st.mfa_pending.get(&m.mfa_token).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "the sign-in expired; start again".into()))?;
+    let (user_id, return_token) = pending.split_once('|').unwrap_or((&pending, "false"));
+    let user = st.db.user_by_id(user_id)?.filter(|u| !u.disabled).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "account unavailable".into()))?;
+    let (sealed, last_step, codes) = st.db.mfa_state(&user.id)?.unwrap_or_default();
+    let secret = sealed.and_then(|s| st.vault.open(&format!("totp:{}", user.id), &s).ok()).and_then(|b| auth::base32_decode(&b));
+    let code = m.code.trim();
+    let mut how = "";
+    if let Some(secret) = &secret {
+        if let Some(step) = auth::verify(secret, code, auth::unix_now(), last_step) {
+            st.db.set_totp_last_step(&user.id, step)?;
+            how = "totp";
+        }
+    }
+    if how.is_empty() && code.len() >= 8 {
+        let h = auth::hash_recovery(code);
+        if codes.contains(&h) {
+            let rest: Vec<String> = codes.into_iter().filter(|c| *c != h).collect();
+            st.db.set_recovery_codes(&user.id, &rest)?;
+            how = "recovery code";
+            st.audit(&user.email, "auth.mfa.recovery_used", &user.id, &format!("{} recovery codes left", rest.len()), ip.as_deref());
+        }
+    }
+    if how.is_empty() {
+        let alive = st.mfa_pending.fail(&m.mfa_token, 5);
+        st.audit(&user.email, "auth.mfa.failed", &user.id, if alive { "wrong code" } else { "wrong code; sign-in cancelled" }, ip.as_deref());
+        return Err(ApiError(StatusCode::UNAUTHORIZED, if alive { "wrong code".into() } else { "too many wrong codes; sign in again".into() }));
+    }
+    st.mfa_pending.take(&m.mfa_token);
+    st.audit(&user.email, "auth.login", &user.id, &format!("with MFA ({how})"), ip.as_deref());
+    start_session(&st, &user, return_token == "true")
+}
+
+async fn mfa_setup(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
+    if auth.user.auth_source != "local" {
+        return Err(bad("single sign-on accounts use your organisation's MFA"));
+    }
+    if auth.user.mfa_enabled {
+        return Err(bad("two-factor authentication is already on; turn it off first to re-enrol"));
+    }
+    let secret = auth::base32_encode(&auth::new_secret());
+    st.db.set_totp_pending(&auth.user.id, &st.vault.seal(&format!("totp:{}", auth.user.id), &secret)?)?;
+    let uri = auth::otpauth_uri(&secret, &auth.user.email);
+    Ok(Json(json!({ "secret": secret, "uri": uri, "qrSvg": auth::qr_svg(&uri)? })))
+}
+
+#[derive(Deserialize)]
+struct CodeReq {
+    code: String,
+}
+
+async fn mfa_enable(State(st): State<S>, auth: AuthUser, Json(c): Json<CodeReq>) -> R<Json<Value>> {
+    let (sealed, _, _) = st.db.mfa_state(&auth.user.id)?.unwrap_or_default();
+    let secret = sealed
+        .and_then(|s| st.vault.open(&format!("totp:{}", auth.user.id), &s).ok())
+        .and_then(|b| auth::base32_decode(&b))
+        .ok_or_else(|| bad("start the setup first"))?;
+    let step = auth::verify(&secret, &c.code, auth::unix_now(), 0).ok_or_else(|| bad("that code didn't match — check the time on your phone and try the next code"))?;
+    let codes = auth::recovery_codes();
+    st.db.enable_mfa(&auth.user.id, &codes.iter().map(|c| auth::hash_recovery(c)).collect::<Vec<_>>())?;
+    st.db.set_totp_last_step(&auth.user.id, step)?;
+    st.audit(&auth.user.email, "auth.mfa.enabled", &auth.user.id, "", auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true, "recoveryCodes": codes })))
+}
+
+#[derive(Deserialize)]
+struct MfaDisable {
+    password: String,
+}
+
+async fn mfa_disable(State(st): State<S>, auth: AuthUser, Json(d): Json<MfaDisable>) -> R<Json<Value>> {
+    if !crypto::verify_password(&d.password, &auth.user.password_hash) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "wrong password".into()));
+    }
+    st.db.disable_mfa(&auth.user.id)?;
+    st.audit(&auth.user.email, "auth.mfa.disabled", &auth.user.id, "", auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true, "requireMfa": st.config.require_mfa })))
+}
+
+async fn reset_user_mfa(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    let u = st.db.user_by_id(&id)?.ok_or_else(not_found)?;
+    st.db.disable_mfa(&id)?;
+    st.db.set_user_disabled(&id, u.disabled)?; // also ends sessions when disabled
+    st.audit(&auth.user.email, "auth.mfa.reset", &id, &u.email, auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ------------------------------------------------------------------ single sign-on (OIDC)
+
+const OIDC_COOKIE: &str = "n8r_oidc";
+
+fn redirect(to: &str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, to.to_string())]).into_response()
+}
+
+fn login_error(msg: &str) -> Response {
+    let enc: String = msg.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    redirect(&format!("/#/login?error={enc}"))
+}
+
+async fn oidc_login(State(st): State<S>) -> Response {
+    let Some(cfg) = st.oidc.clone() else { return StatusCode::NOT_FOUND.into_response() };
+    let state = crypto::new_token();
+    match auth::authorize_url(&st.http, &st.oidc_cache, &cfg, &state).await {
+        Ok((url, req)) => {
+            let key = st.oidc_pending.insert(req);
+            // bind the request to this browser: cookie holds our key, `state` maps to it
+            let mut r = redirect(&url);
+            let secure = if st.config.secure_cookie { "; Secure" } else { "" };
+            r.headers_mut().insert(
+                header::SET_COOKIE,
+                HeaderValue::from_str(&format!("{OIDC_COOKIE}={state}.{key}; HttpOnly; SameSite=Lax; Path=/api/auth/oidc; Max-Age=600{secure}")).unwrap(),
+            );
+            r
+        }
+        Err(e) => {
+            tracing::error!("OIDC login failed: {e:#}");
+            login_error("Single sign-on is unavailable right now.")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OidcCallback {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+async fn oidc_callback(State(st): State<S>, ClientIp(ip): ClientIp, headers: HeaderMap, Query(q): Query<OidcCallback>) -> Response {
+    let Some(cfg) = st.oidc.clone() else { return StatusCode::NOT_FOUND.into_response() };
+    if let Some(e) = q.error {
+        return login_error(&format!("Sign-in was cancelled or refused ({}).", q.error_description.unwrap_or(e)));
+    }
+    let cookie = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|kv| kv.trim().strip_prefix(&format!("{OIDC_COOKIE}=")).map(String::from))
+        .unwrap_or_default();
+    let (cookie_state, key) = cookie.split_once('.').unwrap_or(("", ""));
+    let (Some(code), Some(state)) = (q.code, q.state) else { return login_error("The sign-in response was incomplete.") };
+    if cookie_state.is_empty() || !crypto::constant_time_eq(cookie_state.as_bytes(), state.as_bytes()) {
+        return login_error("The sign-in didn't start in this browser — try again.");
+    }
+    let Some(req) = st.oidc_pending.take(key) else { return login_error("The sign-in expired — try again.") };
+    let id = match auth::complete(&st.http, &st.oidc_cache, &cfg, &code, &req).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("OIDC callback rejected: {e:#}");
+            st.audit("sso", "auth.sso.failed", "oidc", &format!("{e:#}"), ip.as_deref());
+            return login_error("Single sign-on failed. Ask IT to check the n8r SSO settings.");
+        }
+    };
+    if !auth::group_allowed(&cfg, &id.groups) {
+        st.audit(&id.email, "auth.sso.denied", "oidc", "not in an allowed group", ip.as_deref());
+        return login_error("Your account isn't allowed to use n8r. Ask IT for access.");
+    }
+    let role = auth::role_for(&cfg, &id.groups);
+    let user = match st.db.user_by_email(&id.email) {
+        Ok(Some(u)) => u,
+        Ok(None) if cfg.auto_create => {
+            let unusable = match crypto::hash_password(&crypto::new_token()) {
+                Ok(h) => h,
+                Err(_) => return login_error("Sign-in failed."),
+            };
+            match st.db.create_user(&id.email, &unusable, role.unwrap_or("member")) {
+                Ok(u) => {
+                    let _ = st.db.set_auth_source(&u.id, "oidc");
+                    st.audit(&id.email, "user.create", &u.id, &format!("via SSO role={}", u.role), ip.as_deref());
+                    match st.db.user_by_id(&u.id) {
+                        Ok(Some(u)) => u,
+                        _ => return login_error("Sign-in failed."),
+                    }
+                }
+                Err(_) => return login_error("Sign-in failed."),
+            }
+        }
+        Ok(None) => return login_error("No n8r account exists for you yet. Ask an admin to add you."),
+        Err(_) => return login_error("Sign-in failed."),
+    };
+    if user.disabled {
+        st.audit(&user.email, "auth.sso.denied", &user.id, "account disabled", ip.as_deref());
+        return login_error("Your n8r account is disabled.");
+    }
+    if let Some(r) = role {
+        if r != user.role {
+            let _ = st.db.set_role(&user.id, r);
+            st.audit("sso", "user.role_sync", &user.id, &format!("{} -> {r} (from IdP groups)", user.role), ip.as_deref());
+        }
+    }
+    let user = st.db.user_by_id(&user.id).ok().flatten().unwrap_or(user);
+    st.audit(&user.email, "auth.login", &user.id, &format!("via SSO (sub {})", id.subject), ip.as_deref());
+    match start_session(&st, &user, false) {
+        Ok(resp) => {
+            let mut r = redirect("/#/workflows");
+            if let Some(c) = resp.headers().get(header::SET_COOKIE) {
+                r.headers_mut().append(header::SET_COOKIE, c.clone());
+            }
+            r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static("n8r_oidc=; HttpOnly; Path=/api/auth/oidc; Max-Age=0"));
+            r
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn logout(State(st): State<S>, auth: AuthUser, headers: HeaderMap) -> R<Response> {

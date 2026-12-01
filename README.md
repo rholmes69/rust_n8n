@@ -79,6 +79,8 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for client IPs in the audit log |
 | `N8R_OLLAMA_URL` | `http://127.0.0.1:11434` | Default Ollama URL for the Copilot |
 | `N8R_COPILOT_API_KEY` / `OPENROUTER_API_KEY` | — | Copilot cloud API key (overrides the stored one) |
+| `N8R_REQUIRE_MFA` | `false` | Password accounts must enrol in two-factor authentication |
+| `N8R_OIDC_*` | — | Single sign-on — see *Single sign-on and two-factor authentication* |
 | `N8R_METRICS_TOKEN` | — | Enables `/metrics` for Prometheus (bearer token, 16+ chars) |
 | `N8R_VAR_<KEY>` | — | Sets/overrides the variable `$vars.<KEY>` |
 | `RUST_LOG` | `info` | Log level |
@@ -148,6 +150,32 @@ Any node can be **disabled** (it passes its input through).
   `Authorization: Bearer <token>`. Exposes `n8r_executions_total{status,mode}`,
   `n8r_execution_duration_seconds` (histogram), `n8r_node_failures_total{type}`,
   `n8r_webhook_auth_failures_total`, `n8r_workflows_active`, `n8r_executions_running`, `n8r_execution_slots_free`.
+
+### Single sign-on and two-factor authentication
+
+**Two-factor authentication (TOTP)** — Settings → *Two-factor authentication*: scan the QR code with any
+authenticator app, confirm a code, and keep the 10 one-time recovery codes. Sign-in then asks for a code after
+the password (5 wrong codes cancel the attempt; codes can't be replayed). Admins can **Reset MFA** for a user
+who lost their phone. Set `N8R_REQUIRE_MFA=true` to make enrolment mandatory for password accounts — until
+they enrol, users can only reach the setup screen. Secrets are stored encrypted.
+
+**Single sign-on (OpenID Connect)** — works with Microsoft Entra ID, Okta, Google Workspace, Keycloak… Users
+click *Sign in with …* on the login page; accounts are created on first sign-in (or only pre-created ones are
+allowed with `N8R_OIDC_AUTO_CREATE=false`). SSO accounts rely on the identity provider's MFA/conditional access.
+
+| Variable | Example / meaning |
+|---|---|
+| `N8R_OIDC_ISSUER` | `https://login.microsoftonline.com/<tenant-id>/v2.0` |
+| `N8R_OIDC_CLIENT_ID` / `N8R_OIDC_CLIENT_SECRET` | from the app registration |
+| `N8R_OIDC_REDIRECT_URL` | `https://n8r.example.org/api/auth/oidc/callback` (register it with the IdP) |
+| `N8R_OIDC_SCOPES` | default `openid email profile` |
+| `N8R_OIDC_LABEL` | button text, e.g. `Sign in with Microsoft` |
+| `N8R_OIDC_ADMIN_GROUPS` | comma-separated group IDs/names (Entra: group object IDs or app roles) → `admin`; everyone else → `member`. Roles re-sync at each sign-in. |
+| `N8R_OIDC_ALLOWED_GROUPS` | optional: only members of these groups may sign in |
+
+Entra ID: register a web app with the redirect URL, add a client secret, and under *Token configuration* add
+the `groups` (or app roles) and `email` claims. The flow uses PKCE, a state cookie bound to the browser, and
+validates the ID token's signature (JWKS), issuer, audience, expiry and nonce.
 
 ### ✨ AI Copilot
 
@@ -252,7 +280,7 @@ What n8r provides, and what you still need to do:
 
 **Built in**
 
-* Authentication on the editor and API (Argon2id hashes, 12+ char passwords with 3 character
+* Authentication on the editor and API (optional OIDC single sign-on and TOTP two-factor authentication; Argon2id hashes, 12+ char passwords with 3 character
   classes, 5-attempt / 15-minute lockout, sessions stored only as SHA-256 hashes, revoked on
   password change or user disable).
 * Roles: `admin` (users, audit log) and `member`.
@@ -294,6 +322,7 @@ src/
   expr.rs       {{ expression }} resolver (fast path + sandboxed Rhai)
   scheduler.rs  cron triggers, retention/housekeeping
   metrics.rs    Prometheus counters for /metrics
+  auth.rs       TOTP two-factor authentication and OpenID Connect single sign-on
   copilot.rs    AI Copilot: model loop (Ollama / OpenAI-compatible), workflow-editing tools, redaction
   db.rs         SQLite schema & queries
   crypto.rs     AES-GCM vault, Argon2 passwords, tokens
@@ -314,7 +343,7 @@ The editor builds the parameter form from the description automatically.
 ## Roadmap
 
 Ideas for next steps: more integrations (SMTP/email, Slack/Teams, SQL databases, SFTP, FHIR/HL7),
-SSO (OIDC/SAML), API keys, queue mode with multiple workers.
+SAML, API keys, queue mode with multiple workers.
 
 ## License
 

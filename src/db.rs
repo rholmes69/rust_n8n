@@ -134,6 +134,17 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("workflows", "settings")? {
         conn.execute_batch("ALTER TABLE workflows ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'")?;
     }
+    for (col, decl) in [
+        ("auth_source", "TEXT NOT NULL DEFAULT 'local'"),
+        ("mfa_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("totp_secret", "TEXT"),
+        ("totp_last_step", "INTEGER NOT NULL DEFAULT 0"),
+        ("recovery_codes", "TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+        if !has("users", col)? {
+            conn.execute_batch(&format!("ALTER TABLE users ADD COLUMN {col} {decl}"))?;
+        }
+    }
     Ok(())
 }
 
@@ -145,9 +156,14 @@ pub struct User {
     pub role: String,
     pub disabled: bool,
     pub created_at: String,
+    /// "local" (password) or "oidc" (single sign-on).
+    pub auth_source: String,
+    pub mfa_enabled: bool,
     #[serde(skip)]
     pub password_hash: String,
 }
+
+const USER_COLS: &str = "id,email,password_hash,role,disabled,created_at,auth_source,mfa_enabled";
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -185,7 +201,7 @@ impl Db {
                 params![id, email, password_hash, role, created],
             )
             .map_err(|e| anyhow!("could not create user: {e}"))?;
-        Ok(User { id, email: email.into(), role: role.into(), disabled: false, created_at: created, password_hash: password_hash.into() })
+        Ok(User { id, email: email.into(), role: role.into(), disabled: false, created_at: created, password_hash: password_hash.into(), auth_source: "local".into(), mfa_enabled: false })
     }
 
     fn row_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
@@ -196,26 +212,28 @@ impl Db {
             role: r.get(3)?,
             disabled: r.get::<_, i64>(4)? != 0,
             created_at: r.get(5)?,
+            auth_source: r.get(6)?,
+            mfa_enabled: r.get::<_, i64>(7)? != 0,
         })
     }
 
     pub fn user_by_email(&self, email: &str) -> Result<Option<User>> {
         Ok(self
             .c()
-            .query_row("SELECT id,email,password_hash,role,disabled,created_at FROM users WHERE email=?1", [email], Self::row_user)
+            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE email=?1"), [email], Self::row_user)
             .optional()?)
     }
 
     pub fn user_by_id(&self, id: &str) -> Result<Option<User>> {
         Ok(self
             .c()
-            .query_row("SELECT id,email,password_hash,role,disabled,created_at FROM users WHERE id=?1", [id], Self::row_user)
+            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE id=?1"), [id], Self::row_user)
             .optional()?)
     }
 
     pub fn list_users(&self) -> Result<Vec<User>> {
         let c = self.c();
-        let mut st = c.prepare("SELECT id,email,password_hash,role,disabled,created_at FROM users ORDER BY created_at")?;
+        let mut st = c.prepare(&format!("SELECT {USER_COLS} FROM users ORDER BY created_at"))?;
         let rows = st.query_map([], Self::row_user)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -226,6 +244,52 @@ impl Db {
         if disabled {
             c.execute("DELETE FROM sessions WHERE user_id=?1", [id])?;
         }
+        Ok(())
+    }
+
+    pub fn set_role(&self, id: &str, role: &str) -> Result<()> {
+        self.c().execute("UPDATE users SET role=?2 WHERE id=?1", params![id, role])?;
+        Ok(())
+    }
+
+    pub fn set_auth_source(&self, id: &str, source: &str) -> Result<()> {
+        self.c().execute("UPDATE users SET auth_source=?2 WHERE id=?1", params![id, source])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ MFA (secret sealed by the caller)
+
+    pub fn set_totp_pending(&self, id: &str, sealed: &str) -> Result<()> {
+        self.c().execute("UPDATE users SET totp_secret=?2, mfa_enabled=0, totp_last_step=0 WHERE id=?1", params![id, sealed])?;
+        Ok(())
+    }
+
+    pub fn enable_mfa(&self, id: &str, recovery_hashes: &[String]) -> Result<()> {
+        self.c().execute("UPDATE users SET mfa_enabled=1, recovery_codes=?2 WHERE id=?1", params![id, serde_json::to_string(recovery_hashes)?])?;
+        Ok(())
+    }
+
+    pub fn disable_mfa(&self, id: &str) -> Result<()> {
+        self.c().execute("UPDATE users SET mfa_enabled=0, totp_secret=NULL, totp_last_step=0, recovery_codes='[]' WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// (sealed secret, last used time step, recovery code hashes)
+    pub fn mfa_state(&self, id: &str) -> Result<Option<(Option<String>, i64, Vec<String>)>> {
+        let row: Option<(Option<String>, i64, String)> = self
+            .c()
+            .query_row("SELECT totp_secret, totp_last_step, recovery_codes FROM users WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        Ok(row.map(|(s, l, c)| (s, l, serde_json::from_str(&c).unwrap_or_default())))
+    }
+
+    pub fn set_totp_last_step(&self, id: &str, step: i64) -> Result<()> {
+        self.c().execute("UPDATE users SET totp_last_step=?2 WHERE id=?1", params![id, step])?;
+        Ok(())
+    }
+
+    pub fn set_recovery_codes(&self, id: &str, hashes: &[String]) -> Result<()> {
+        self.c().execute("UPDATE users SET recovery_codes=?2 WHERE id=?1", params![id, serde_json::to_string(hashes)?])?;
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 //! n8r — a self-hosted, n8n-style workflow automation server written in Rust.
 
 mod api;
+mod auth;
 mod copilot;
 mod crypto;
 mod db;
@@ -33,6 +34,8 @@ pub struct Config {
     pub trust_proxy: bool,
     /// Bearer token required by /metrics; the endpoint is off when unset.
     pub metrics_token: Option<String>,
+    /// Local (password) accounts must enrol in MFA before using the app.
+    pub require_mfa: bool,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -56,6 +59,7 @@ impl Config {
             secure_cookie: env_or("N8R_SECURE_COOKIE", "false") == "true",
             trust_proxy: env_or("N8R_TRUST_PROXY", "false") == "true",
             metrics_token: std::env::var("N8R_METRICS_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| t.len() >= 16),
+            require_mfa: env_or("N8R_REQUIRE_MFA", "false") == "true",
         })
     }
 }
@@ -69,6 +73,12 @@ pub struct AppState {
     pub schedules: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     pub login_failures: Mutex<HashMap<String, (u32, Instant)>>,
     pub metrics: metrics::Metrics,
+    /// Password-verified logins waiting for an MFA code (user id).
+    pub mfa_pending: auth::Pending<String>,
+    /// OIDC authorization requests by `state`.
+    pub oidc_pending: auth::Pending<auth::OidcRequest>,
+    pub oidc: Option<auth::OidcConfig>,
+    pub oidc_cache: auth::OidcCache,
 }
 
 impl AppState {
@@ -102,6 +112,10 @@ impl AppState {
             schedules: Mutex::new(HashMap::new()),
             login_failures: Mutex::new(HashMap::new()),
             metrics: metrics::Metrics::default(),
+            mfa_pending: auth::Pending::new(std::time::Duration::from_secs(300)),
+            oidc_pending: auth::Pending::new(std::time::Duration::from_secs(600)),
+            oidc: auth::OidcConfig::from_env(),
+            oidc_cache: auth::OidcCache::default(),
         })
     }
 }
@@ -129,6 +143,9 @@ async fn main() -> Result<()> {
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse().context("bad N8R_HOST/N8R_PORT")?;
     if !addr.ip().is_loopback() {
         tracing::warn!("listening on {addr} (not loopback). Put n8r behind an HTTPS reverse proxy and set N8R_SECURE_COOKIE=true.");
+    }
+    if let Some(o) = &state.oidc {
+        tracing::info!("single sign-on enabled with {}", o.issuer);
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("n8r listening on http://{addr}");
@@ -172,6 +189,7 @@ pub fn test_state() -> AppState {
         secure_cookie: false,
         trust_proxy: false,
         metrics_token: None,
+        require_mfa: false,
     };
     AppState::build(config, db::Db::open_in_memory().unwrap()).unwrap()
 }
