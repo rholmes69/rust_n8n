@@ -1,0 +1,154 @@
+{
+  "name": "Help-desk email triage with AI",
+  "description": "Each email to the help-desk mailbox is classified by the AI node (local model by default), routed to the right Teams channel, and the sender gets an acknowledgement.",
+  "tags": [
+    "IT",
+    "AI",
+    "email"
+  ],
+  "settings": {},
+  "nodes": [
+    {
+      "id": "mail",
+      "name": "New help-desk email",
+      "type": "emailTrigger",
+      "position": [
+        80,
+        220
+      ],
+      "parameters": {
+        "credentialId": "",
+        "mailbox": "INBOX",
+        "pollSeconds": 60,
+        "markRead": true
+      },
+      "requiresCredential": "imap"
+    },
+    {
+      "id": "ai",
+      "name": "Classify",
+      "type": "ai",
+      "position": [
+        340,
+        220
+      ],
+      "parameters": {
+        "operation": "classify",
+        "text": "Subject: {{ $json.subject }}\n\n{{ $json.text }}",
+        "categories": "Hardware, Software, Access request, Network, Other",
+        "outputField": "ai"
+      }
+    },
+    {
+      "id": "route",
+      "name": "Route",
+      "type": "switch",
+      "position": [
+        600,
+        160
+      ],
+      "parameters": {
+        "value": "{{ $json.ai.category }}",
+        "operation": "equals",
+        "rules": [
+          {
+            "name": "access",
+            "value": "Access request"
+          }
+        ],
+        "fallback": true
+      }
+    },
+    {
+      "id": "idt",
+      "name": "Identity team",
+      "type": "teams",
+      "position": [
+        860,
+        80
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "Access request from {{ $json.from }}",
+        "text": "{{ $json.subject }}",
+        "facts": [
+          {
+            "name": "Why",
+            "value": "{{ $json.ai.reason }}"
+          }
+        ]
+      },
+      "requiresCredential": "teamsWebhook"
+    },
+    {
+      "id": "sd",
+      "name": "Service desk",
+      "type": "teams",
+      "position": [
+        860,
+        240
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "{{ $json.ai.category }}: {{ $json.subject }}",
+        "text": "From {{ $json.from }}",
+        "facts": [
+          {
+            "name": "Confidence",
+            "value": "{{ $json.ai.confidence }}"
+          }
+        ]
+      },
+      "requiresCredential": "teamsWebhook"
+    },
+    {
+      "id": "ack",
+      "name": "Acknowledge sender",
+      "type": "sendEmail",
+      "position": [
+        600,
+        340
+      ],
+      "parameters": {
+        "credentialId": "",
+        "to": "{{ $json.from }}",
+        "subject": "Re: {{ $json.subject }}",
+        "format": "text",
+        "body": "Thanks — we've received your request ({{ $json.ai.category }}) and the right team has been notified.\n\nIT Service Desk"
+      },
+      "requiresCredential": "smtp"
+    }
+  ],
+  "connections": [
+    {
+      "source": "mail",
+      "target": "ai",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "ai",
+      "target": "route",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "route",
+      "target": "idt",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "route",
+      "target": "sd",
+      "sourceOutput": 1,
+      "targetInput": 0
+    },
+    {
+      "source": "ai",
+      "target": "ack",
+      "sourceOutput": 0,
+      "targetInput": 0
+    }
+  ]
+}

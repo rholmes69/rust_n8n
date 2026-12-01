@@ -300,6 +300,19 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "ai", "displayName": "AI", "group": "action", "color": "#8b5cf6",
+                "description": "Summarises, classifies, extracts fields from, or runs a prompt over item text with the configured model (local Ollama by default — Settings → AI Copilot).",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "operation", "label": "Task", "kind": "options", "default": "summarize", "options": ["summarize","classify","extract","prompt"]},
+                    {"name": "text", "label": "Text", "kind": "text", "default": "{{ $json.text }}"},
+                    {"name": "categories", "label": "Categories (classify, comma-separated)", "kind": "string", "default": "", "placeholder": "Hardware, Software, Access request, Other"},
+                    {"name": "fields", "label": "Fields to extract (name → what it is)", "kind": "fields", "default": []},
+                    {"name": "instructions", "label": "Instructions / prompt", "kind": "text", "default": ""},
+                    {"name": "outputField", "label": "Put the result in field", "kind": "string", "default": "ai"}
+                ]
+            }),
+            json!({
                 "type": "noOp", "displayName": "No Operation", "group": "action", "color": "#b0b0b0",
                 "description": "Passes items through unchanged.",
                 "inputs": 1, "outputs": ["main"], "parameters": []
@@ -486,6 +499,7 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
             Ok(vec![items])
         }
         "sendEmail" => exec_send_email(ctx, input).await.map(|i| vec![i]),
+        "ai" => exec_ai(ctx, input).await.map(|i| vec![i]),
         "sql" => exec_sql(ctx, input).await.map(|i| vec![i]),
         "sftp" => exec_sftp(ctx, input).await.map(|i| vec![i]),
         "teams" => exec_teams(ctx, input).await.map(|i| vec![i]),
@@ -983,6 +997,39 @@ async fn exec_directory(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
             p["filter"] = json!(expr::resolve_str_escaped(&raw, &ctx.expr_ctx(item, i), crate::directory::ldap_escape)?);
             out.extend(crate::directory::active_directory(ctx.state, &cred, &op, &p, phi).await?);
         }
+    }
+    Ok(out)
+}
+
+async fn exec_ai(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let field = {
+        let f = expr::value_to_string(&ctx.raw("outputField"));
+        if f.trim().is_empty() { "ai".to_string() } else { f.trim().to_string() }
+    };
+    let mut out = vec![];
+    for (i, item) in each_item(input).into_iter().enumerate() {
+        let task = crate::ai::AiTask {
+            operation: op.clone(),
+            text: ctx.param_str("text", &item, i)?,
+            instructions: ctx.param_str("instructions", &item, i)?,
+            categories: ctx.param_str("categories", &item, i)?.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect(),
+            fields: match ctx.param("fields", &item, i)? {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|f| Some((f["name"].as_str()?.trim().to_string(), expr::value_to_string(&f["value"]))))
+                    .filter(|(n, _)| !n.is_empty())
+                    .collect(),
+                _ => vec![],
+            },
+        };
+        let (value, cost) = crate::ai::run_task(ctx.state, ctx.workflow.settings.contains_phi, &task).await?;
+        let mut it = if item.is_object() { item } else { json!({ "value": item }) };
+        set_path(&mut it, &field, value);
+        if cost > 0.0 {
+            set_path(&mut it, &format!("{field}Cost"), json!(cost));
+        }
+        out.push(it);
     }
     Ok(out)
 }

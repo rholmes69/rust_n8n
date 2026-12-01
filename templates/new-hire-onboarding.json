@@ -1,0 +1,184 @@
+{
+  "name": "New hire onboarding",
+  "description": "HR posts a new hire → look up the Entra account, add it to the starter group, tell IT in Teams and email the manager.",
+  "tags": [
+    "IT",
+    "identity",
+    "HR"
+  ],
+  "settings": {},
+  "nodes": [
+    {
+      "id": "hook",
+      "name": "HR new hire",
+      "type": "webhook",
+      "position": [
+        80,
+        200
+      ],
+      "parameters": {
+        "path": "new-hire",
+        "httpMethod": "POST",
+        "authentication": "headerAuth",
+        "credentialId": "",
+        "responseMode": "onReceived"
+      },
+      "requiresCredential": "httpHeaderAuth"
+    },
+    {
+      "id": "norm",
+      "name": "Normalize",
+      "type": "set",
+      "position": [
+        340,
+        200
+      ],
+      "parameters": {
+        "keepOnlySet": true,
+        "fields": [
+          {
+            "name": "upn",
+            "value": "{{ $json.body.upn }}"
+          },
+          {
+            "name": "name",
+            "value": "{{ $json.body.displayName }}"
+          },
+          {
+            "name": "department",
+            "value": "{{ $json.body.department }}"
+          },
+          {
+            "name": "manager",
+            "value": "{{ $json.body.managerEmail }}"
+          },
+          {
+            "name": "startDate",
+            "value": "{{ $json.body.startDate }}"
+          }
+        ]
+      }
+    },
+    {
+      "id": "user",
+      "name": "Find Entra account",
+      "type": "entra",
+      "position": [
+        600,
+        200
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "getUser",
+        "user": "{{ $json.upn }}"
+      },
+      "requiresCredential": "entraApp",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 5,
+        "waitBetweenTries": 60000,
+        "notes": "Accounts can take a few minutes to sync from AD."
+      }
+    },
+    {
+      "id": "grp",
+      "name": "Add to starter group",
+      "type": "entra",
+      "position": [
+        860,
+        200
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "addToGroup",
+        "user": "{{ $node[\"Normalize\"].json.upn }}",
+        "group": "00000000-0000-0000-0000-000000000000"
+      },
+      "requiresCredential": "entraApp",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000,
+        "notes": "Replace the group object ID."
+      }
+    },
+    {
+      "id": "teams",
+      "name": "Tell IT",
+      "type": "teams",
+      "position": [
+        1120,
+        120
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "New hire: {{ $node[\"Normalize\"].json.name }}",
+        "text": "Account ready and added to the starter group.",
+        "facts": [
+          {
+            "name": "UPN",
+            "value": "{{ $node[\"Normalize\"].json.upn }}"
+          },
+          {
+            "name": "Department",
+            "value": "{{ $node[\"Normalize\"].json.department }}"
+          },
+          {
+            "name": "Start",
+            "value": "{{ $node[\"Normalize\"].json.startDate }}"
+          }
+        ]
+      },
+      "requiresCredential": "teamsWebhook"
+    },
+    {
+      "id": "mail",
+      "name": "Email the manager",
+      "type": "sendEmail",
+      "position": [
+        1120,
+        300
+      ],
+      "parameters": {
+        "credentialId": "",
+        "to": "{{ $node[\"Normalize\"].json.manager }}",
+        "subject": "Accounts ready for {{ $node[\"Normalize\"].json.name }}",
+        "format": "text",
+        "body": "Hello,\n\nThe accounts for {{ $node[\"Normalize\"].json.name }} ({{ $node[\"Normalize\"].json.upn }}) are ready for their first day on {{ $node[\"Normalize\"].json.startDate }}.\n\nIT Service Desk"
+      },
+      "requiresCredential": "smtp"
+    }
+  ],
+  "connections": [
+    {
+      "source": "hook",
+      "target": "norm",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "norm",
+      "target": "user",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "user",
+      "target": "grp",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "grp",
+      "target": "teams",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "grp",
+      "target": "mail",
+      "sourceOutput": 0,
+      "targetInput": 0
+    }
+  ]
+}

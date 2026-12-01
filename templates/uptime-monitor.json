@@ -1,0 +1,121 @@
+{
+  "name": "Uptime monitor",
+  "description": "Every 5 minutes, call a health URL ($vars.MONITOR_URL); if it doesn't answer 200 within 10 s, alert Teams and email the on-call address ($vars.ONCALL_EMAIL).",
+  "tags": [
+    "IT",
+    "monitoring"
+  ],
+  "settings": {},
+  "nodes": [
+    {
+      "id": "cron",
+      "name": "Every 5 minutes",
+      "type": "schedule",
+      "position": [
+        80,
+        200
+      ],
+      "parameters": {
+        "cron": "0 */5 * * * *"
+      }
+    },
+    {
+      "id": "get",
+      "name": "Check site",
+      "type": "httpRequest",
+      "position": [
+        320,
+        200
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "{{ $vars.MONITOR_URL }}",
+        "fullResponse": true,
+        "timeout": 10,
+        "continueOnFail": true
+      }
+    },
+    {
+      "id": "ok",
+      "name": "Healthy?",
+      "type": "if",
+      "position": [
+        560,
+        200
+      ],
+      "parameters": {
+        "value1": "{{ $json.statusCode }}",
+        "operation": "equals",
+        "value2": "200"
+      }
+    },
+    {
+      "id": "teams",
+      "name": "Alert Teams",
+      "type": "teams",
+      "position": [
+        820,
+        280
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "🔴 {{ $vars.MONITOR_URL }} is down",
+        "text": "{{ $json.error }}",
+        "facts": [
+          {
+            "name": "Status",
+            "value": "{{ $json.statusCode }}"
+          },
+          {
+            "name": "Checked",
+            "value": "{{ $now }}"
+          }
+        ]
+      },
+      "requiresCredential": "teamsWebhook"
+    },
+    {
+      "id": "mail",
+      "name": "Email on-call",
+      "type": "sendEmail",
+      "position": [
+        820,
+        400
+      ],
+      "parameters": {
+        "credentialId": "",
+        "to": "{{ $vars.ONCALL_EMAIL }}",
+        "subject": "DOWN: {{ $vars.MONITOR_URL }}",
+        "format": "text",
+        "body": "Health check failed at {{ $now }}.\nStatus: {{ $json.statusCode }}\n{{ $json.error }}"
+      },
+      "requiresCredential": "smtp"
+    }
+  ],
+  "connections": [
+    {
+      "source": "cron",
+      "target": "get",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "get",
+      "target": "ok",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "ok",
+      "target": "teams",
+      "sourceOutput": 1,
+      "targetInput": 0
+    },
+    {
+      "source": "ok",
+      "target": "mail",
+      "sourceOutput": 1,
+      "targetInput": 0
+    }
+  ]
+}

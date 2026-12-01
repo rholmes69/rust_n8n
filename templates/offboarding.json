@@ -1,0 +1,168 @@
+{
+  "name": "Employee offboarding",
+  "description": "HR posts a departure → disable the Entra account, revoke sign-in sessions, disable the on-prem AD account and notify IT.",
+  "tags": [
+    "IT",
+    "identity",
+    "security"
+  ],
+  "settings": {},
+  "nodes": [
+    {
+      "id": "hook",
+      "name": "HR departure",
+      "type": "webhook",
+      "position": [
+        80,
+        200
+      ],
+      "parameters": {
+        "path": "offboard",
+        "httpMethod": "POST",
+        "authentication": "headerAuth",
+        "credentialId": "",
+        "responseMode": "lastNode"
+      },
+      "requiresCredential": "httpHeaderAuth"
+    },
+    {
+      "id": "who",
+      "name": "Departing user",
+      "type": "set",
+      "position": [
+        340,
+        200
+      ],
+      "parameters": {
+        "keepOnlySet": true,
+        "fields": [
+          {
+            "name": "upn",
+            "value": "{{ $json.body.upn }}"
+          },
+          {
+            "name": "sam",
+            "value": "{{ $json.body.samAccountName }}"
+          },
+          {
+            "name": "name",
+            "value": "{{ $json.body.displayName }}"
+          }
+        ]
+      }
+    },
+    {
+      "id": "dis",
+      "name": "Disable Entra account",
+      "type": "entra",
+      "position": [
+        600,
+        200
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "disableUser",
+        "user": "{{ $json.upn }}"
+      },
+      "requiresCredential": "entraApp",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000
+      }
+    },
+    {
+      "id": "rev",
+      "name": "Revoke sessions",
+      "type": "entra",
+      "position": [
+        860,
+        200
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "revokeSessions",
+        "user": "{{ $node[\"Departing user\"].json.upn }}"
+      },
+      "requiresCredential": "entraApp",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000
+      }
+    },
+    {
+      "id": "ad",
+      "name": "Disable AD account",
+      "type": "activeDirectory",
+      "position": [
+        1120,
+        200
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "disableUser",
+        "user": "{{ $node[\"Departing user\"].json.sam }}"
+      },
+      "requiresCredential": "ldap",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000
+      }
+    },
+    {
+      "id": "teams",
+      "name": "Notify IT",
+      "type": "teams",
+      "position": [
+        1380,
+        200
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "Offboarded: {{ $node[\"Departing user\"].json.name }}",
+        "text": "Entra and AD accounts disabled; all sessions revoked.",
+        "facts": [
+          {
+            "name": "UPN",
+            "value": "{{ $node[\"Departing user\"].json.upn }}"
+          }
+        ]
+      },
+      "requiresCredential": "teamsWebhook"
+    }
+  ],
+  "connections": [
+    {
+      "source": "hook",
+      "target": "who",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "who",
+      "target": "dis",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "dis",
+      "target": "rev",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "rev",
+      "target": "ad",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "ad",
+      "target": "teams",
+      "sourceOutput": 0,
+      "targetInput": 0
+    }
+  ]
+}

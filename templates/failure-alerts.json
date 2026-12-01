@@ -1,0 +1,84 @@
+{
+  "name": "Workflow failure alerts",
+  "description": "Pick this as the error workflow of your production workflows: posts the failure to Teams with a link to the executions and emails IT.",
+  "tags": [
+    "IT",
+    "monitoring",
+    "reliability"
+  ],
+  "settings": {},
+  "nodes": [
+    {
+      "id": "err",
+      "name": "On failure",
+      "type": "errorTrigger",
+      "position": [
+        80,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "teams",
+      "name": "Post to Teams",
+      "type": "teams",
+      "position": [
+        340,
+        140
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "⚠ Workflow failed: {{ $json.workflow.name }}",
+        "text": "{{ $json.execution.error }}",
+        "facts": [
+          {
+            "name": "Failed node",
+            "value": "{{ $json.execution.lastNode }}"
+          },
+          {
+            "name": "Trigger",
+            "value": "{{ $json.execution.mode }}"
+          },
+          {
+            "name": "Execution",
+            "value": "{{ $json.execution.id }}"
+          }
+        ],
+        "buttonText": "Open executions",
+        "buttonUrl": "{{ $vars.N8R_URL }}/#/executions?workflowId={{ $json.workflow.id }}"
+      },
+      "requiresCredential": "teamsWebhook"
+    },
+    {
+      "id": "mail",
+      "name": "Email IT",
+      "type": "sendEmail",
+      "position": [
+        340,
+        300
+      ],
+      "parameters": {
+        "credentialId": "",
+        "to": "{{ $vars.IT_EMAIL }}",
+        "subject": "n8r workflow failed: {{ $json.workflow.name }}",
+        "format": "text",
+        "body": "Workflow: {{ $json.workflow.name }}\nNode: {{ $json.execution.lastNode }}\nError: {{ $json.execution.error }}\nExecution: {{ $json.execution.id }}"
+      },
+      "requiresCredential": "smtp"
+    }
+  ],
+  "connections": [
+    {
+      "source": "err",
+      "target": "teams",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "err",
+      "target": "mail",
+      "sourceOutput": 0,
+      "targetInput": 0
+    }
+  ]
+}

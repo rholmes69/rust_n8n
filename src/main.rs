@@ -1,5 +1,6 @@
 //! n8r — a self-hosted, n8n-style workflow automation server written in Rust.
 
+mod ai;
 mod api;
 mod auth;
 mod copilot;

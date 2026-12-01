@@ -1,0 +1,183 @@
+{
+  "name": "ADT feed → bed board in Teams",
+  "description": "Receives ADT messages over MLLP and posts admits (A01), transfers (A02) and discharges (A03) with unit/room to a bed-management channel. No names are posted.",
+  "tags": [
+    "clinical",
+    "HL7",
+    "PHI"
+  ],
+  "settings": {
+    "containsPhi": true
+  },
+  "nodes": [
+    {
+      "id": "in",
+      "name": "ADT in",
+      "type": "hl7Trigger",
+      "position": [
+        80,
+        220
+      ],
+      "parameters": {
+        "port": 2577,
+        "bindAddress": "127.0.0.1",
+        "allowedIps": ""
+      }
+    },
+    {
+      "id": "ev",
+      "name": "Event",
+      "type": "switch",
+      "position": [
+        340,
+        220
+      ],
+      "parameters": {
+        "value": "{{ $json.triggerEvent }}",
+        "operation": "equals",
+        "rules": [
+          {
+            "name": "admit",
+            "value": "A01"
+          },
+          {
+            "name": "transfer",
+            "value": "A02"
+          },
+          {
+            "name": "discharge",
+            "value": "A03"
+          }
+        ],
+        "fallback": false
+      }
+    },
+    {
+      "id": "a",
+      "name": "Admitted",
+      "type": "set",
+      "position": [
+        600,
+        100
+      ],
+      "parameters": {
+        "fields": [
+          {
+            "name": "event",
+            "value": "Admission"
+          }
+        ]
+      }
+    },
+    {
+      "id": "t",
+      "name": "Transferred",
+      "type": "set",
+      "position": [
+        600,
+        220
+      ],
+      "parameters": {
+        "fields": [
+          {
+            "name": "event",
+            "value": "Transfer"
+          }
+        ]
+      }
+    },
+    {
+      "id": "d",
+      "name": "Discharged",
+      "type": "set",
+      "position": [
+        600,
+        340
+      ],
+      "parameters": {
+        "fields": [
+          {
+            "name": "event",
+            "value": "Discharge"
+          }
+        ]
+      }
+    },
+    {
+      "id": "post",
+      "name": "Post to bed board",
+      "type": "teams",
+      "position": [
+        880,
+        220
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "{{ $json.event }}",
+        "facts": [
+          {
+            "name": "Unit",
+            "value": "{{ $json.values[\"PV1.3.1\"] }}"
+          },
+          {
+            "name": "Room",
+            "value": "{{ $json.values[\"PV1.3.2\"] }}"
+          },
+          {
+            "name": "Bed",
+            "value": "{{ $json.values[\"PV1.3.3\"] }}"
+          },
+          {
+            "name": "Time",
+            "value": "{{ $json.values[\"MSH.7\"] }}"
+          }
+        ]
+      },
+      "requiresCredential": "teamsWebhook"
+    }
+  ],
+  "connections": [
+    {
+      "source": "in",
+      "target": "ev",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "ev",
+      "target": "a",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "ev",
+      "target": "t",
+      "sourceOutput": 1,
+      "targetInput": 0
+    },
+    {
+      "source": "ev",
+      "target": "d",
+      "sourceOutput": 2,
+      "targetInput": 0
+    },
+    {
+      "source": "a",
+      "target": "post",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "t",
+      "target": "post",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "d",
+      "target": "post",
+      "sourceOutput": 0,
+      "targetInput": 0
+    }
+  ]
+}

@@ -1,0 +1,145 @@
+{
+  "name": "Lab result routing (HL7 ORU → FHIR, critical alerts)",
+  "description": "Receives ORU^R01 lab results over MLLP. Critical values (HH/LL) page the on-call channel; everything else is stored as a FHIR Observation. Tagged as containing PHI: Teams and the FHIR server must be approved for PHI.",
+  "tags": [
+    "clinical",
+    "HL7",
+    "FHIR",
+    "PHI"
+  ],
+  "settings": {
+    "containsPhi": true
+  },
+  "nodes": [
+    {
+      "id": "in",
+      "name": "Lab results in",
+      "type": "hl7Trigger",
+      "position": [
+        80,
+        220
+      ],
+      "parameters": {
+        "port": 2576,
+        "bindAddress": "127.0.0.1",
+        "allowedIps": ""
+      }
+    },
+    {
+      "id": "oru",
+      "name": "Is a result?",
+      "type": "if",
+      "position": [
+        340,
+        220
+      ],
+      "parameters": {
+        "value1": "{{ $json.messageCode }}",
+        "operation": "equals",
+        "value2": "ORU"
+      }
+    },
+    {
+      "id": "crit",
+      "name": "Abnormal flag",
+      "type": "switch",
+      "position": [
+        600,
+        220
+      ],
+      "parameters": {
+        "value": "{{ $json.values[\"OBX.8\"] }}",
+        "operation": "equals",
+        "rules": [
+          {
+            "name": "critical high",
+            "value": "HH"
+          },
+          {
+            "name": "critical low",
+            "value": "LL"
+          }
+        ],
+        "fallback": true
+      }
+    },
+    {
+      "id": "page",
+      "name": "Page on-call",
+      "type": "teams",
+      "position": [
+        900,
+        100
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "CRITICAL lab value",
+        "text": "{{ $json.values[\"OBX.3.2\"] }}: {{ $json.values[\"OBX.5\"] }} {{ $json.values[\"OBX.6\"] }} ({{ $json.values[\"OBX.8\"] }})",
+        "facts": [
+          {
+            "name": "MRN",
+            "value": "{{ $json.patient.id }}"
+          },
+          {
+            "name": "Message",
+            "value": "{{ $json.controlId }}"
+          }
+        ]
+      },
+      "requiresCredential": "teamsWebhook"
+    },
+    {
+      "id": "fhir",
+      "name": "Store as Observation",
+      "type": "fhir",
+      "position": [
+        900,
+        320
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "create",
+        "resourceType": "Observation",
+        "resource": "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"{{ $json.values[\\\"OBX.3.2\\\"] }}\"},\"subject\":{\"identifier\":{\"value\":\"{{ $json.patient.id }}\"}},\"valueString\":\"{{ $json.values[\\\"OBX.5\\\"] }} {{ $json.values[\\\"OBX.6\\\"] }}\"}"
+      },
+      "requiresCredential": "fhir",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000
+      }
+    }
+  ],
+  "connections": [
+    {
+      "source": "in",
+      "target": "oru",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "oru",
+      "target": "crit",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "crit",
+      "target": "page",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "crit",
+      "target": "page",
+      "sourceOutput": 1,
+      "targetInput": 0
+    },
+    {
+      "source": "crit",
+      "target": "fhir",
+      "sourceOutput": 2,
+      "targetInput": 0
+    }
+  ]
+}
