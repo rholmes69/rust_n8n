@@ -39,6 +39,10 @@ async function api(method, path, body) {
   let data = null;
   try { data = await r.json(); } catch (_) { /* empty */ }
   if (r.status === 401 && !path.startsWith('/auth/login')) { S.me = null; location.hash = '#/login'; throw new Error('Please sign in'); }
+  if (r.status === 403 && data && String(data.error).startsWith('mfa_enrollment_required')) {
+    if (location.hash !== '#/settings') location.hash = '#/settings';
+    throw new Error('Your organisation requires two-factor authentication. Set it up below to continue.');
+  }
   if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
   return data;
 }
@@ -86,27 +90,48 @@ async function logout() {
 }
 
 // ------------------------------------------------------------------ auth pages
-function authPage(mode) {
+function authPage(mode, params) {
   const email = h('input', { type: 'email', autocomplete: 'username', placeholder: 'you@example.org' });
   const pw = h('input', { type: 'password', autocomplete: mode === 'setup' ? 'new-password' : 'current-password' });
-  const err = h('div', { class: 'err' });
-  const submit = async (e) => {
+  const err = h('div', { class: 'err' }, (params && params.get('error')) || '');
+  const sso = S.setup && S.setup.sso;
+  const box = h('form', { class: 'auth-box' });
+  const mfaStep = (mfaToken) => {
+    const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123456 or a recovery code' });
+    const e2 = h('div', { class: 'err' });
+    box.onsubmit = async (ev) => {
+      ev.preventDefault(); e2.textContent = '';
+      try { const r = await api('POST', '/auth/mfa/verify', { mfaToken, code: code.value }); S.me = r.user; location.hash = '#/workflows'; }
+      catch (ex) { e2.textContent = ex.message; if (/sign in again|expired/.test(ex.message)) setTimeout(() => authPage('login'), 1500); }
+    };
+    box.replaceChildren(h('h2', {}, 'Two-factor authentication'),
+      h('div', { class: 'help' }, 'Enter the 6-digit code from your authenticator app, or one of your recovery codes.'),
+      h('label', {}, 'Code'), code,
+      h('div', { style: { marginTop: '16px' } }, h('button', { class: 'primary', type: 'submit', style: { width: '100%' } }, 'Verify')),
+      h('div', { style: { marginTop: '8px' } }, h('button', { type: 'button', class: 'small', onclick: () => authPage('login') }, '← Back')), e2);
+    code.focus();
+  };
+  box.onsubmit = async (e) => {
     e.preventDefault(); err.textContent = '';
     try {
       const r = await api('POST', mode === 'setup' ? '/setup' : '/auth/login', { email: email.value, password: pw.value });
+      if (r.mfaRequired) return mfaStep(r.mfaToken);
       S.me = r.user; location.hash = '#/workflows';
     } catch (ex) { err.textContent = ex.message; }
   };
-  $app.replaceChildren(h('div', { class: 'auth-wrap' },
-    h('form', { class: 'auth-box', onsubmit: submit },
-      h('h2', {}, mode === 'setup' ? 'Create the admin account' : 'Sign in to n8r'),
-      h('div', { class: 'help' }, mode === 'setup'
-        ? 'First run: this account will be the administrator. Use 12+ characters with 3 of: lowercase, uppercase, digit, symbol.'
-        : 'Workflow automation'),
-      h('label', {}, 'Email'), email,
-      h('label', {}, 'Password'), pw,
-      h('div', { style: { marginTop: '16px' } }, h('button', { class: 'primary', type: 'submit', style: { width: '100%' } }, mode === 'setup' ? 'Create account' : 'Sign in')),
-      err)));
+  box.append(
+    h('h2', {}, mode === 'setup' ? 'Create the admin account' : 'Sign in to n8r'),
+    h('div', { class: 'help' }, mode === 'setup'
+      ? 'First run: this account will be the administrator. Use 12+ characters with 3 of: lowercase, uppercase, digit, symbol.'
+      : 'Workflow automation'),
+    sso && mode !== 'setup' ? h('div', { style: { marginTop: '16px' } },
+      h('a', { class: 'btn sso-btn', href: '/api/auth/oidc/login' }, sso.label),
+      h('div', { class: 'or' }, 'or with a local account')) : null,
+    h('label', {}, 'Email'), email,
+    h('label', {}, 'Password'), pw,
+    h('div', { style: { marginTop: '16px' } }, h('button', { class: 'primary', type: 'submit', style: { width: '100%' } }, mode === 'setup' ? 'Create account' : 'Sign in')),
+    err);
+  $app.replaceChildren(h('div', { class: 'auth-wrap' }, box));
   email.focus();
 }
 
@@ -1127,6 +1152,51 @@ async function copilotSettingsCard(isAdmin) {
   return card;
 }
 
+function mfaCard() {
+  const card = h('div', { class: 'card' });
+  const me = S.me;
+  const title = h('h3', { style: { marginTop: 0 } }, 'Two-factor authentication');
+  if (me.authSource === 'oidc') {
+    card.append(title, h('div', { class: 'help' }, 'You sign in with single sign-on; your organisation\'s MFA applies.'));
+    return card;
+  }
+  if (me.mfaEnabled) {
+    const pw = h('input', { type: 'password', placeholder: 'your password', autocomplete: 'current-password' });
+    card.append(title, h('div', {}, h('span', { class: 'badge on' }, '✓ On'), ' Codes from your authenticator app are required at sign-in.'),
+      h('label', {}, 'Turn off (confirm with your password)'), h('div', { class: 'row' }, pw,
+        h('button', { class: 'danger', onclick: async () => {
+          try { await api('POST', '/auth/mfa/disable', { password: pw.value }); S.me.mfaEnabled = false; toast('Two-factor authentication turned off'); route(); } catch (e) { toast(e.message, true); }
+        } }, 'Turn off')));
+    return card;
+  }
+  const required = S.setup && S.setup.requireMfa;
+  card.append(title,
+    required ? h('div', { class: 'notice' }, 'Required by your organisation — set it up to continue using n8r.') : null,
+    h('div', { class: 'help' }, 'Protect your account with an authenticator app (Microsoft Authenticator, Google Authenticator, 1Password…).'),
+    h('button', { class: 'primary', style: { marginTop: '10px' }, onclick: async () => {
+      try {
+        const s = await api('POST', '/auth/mfa/setup');
+        const code = h('input', { inputmode: 'numeric', placeholder: '6-digit code', autocomplete: 'one-time-code' });
+        card.replaceChildren(title,
+          h('div', { class: 'help' }, '1. Scan this QR code with your authenticator app (or enter the key by hand).'),
+          h('img', { src: 'data:image/svg+xml;base64,' + btoa(s.qrSvg), width: 200, height: 200, alt: 'QR code for your authenticator app' }),
+          h('div', { class: 'webhook-url' }, s.secret.replace(/(.{4})/g, '$1 ').trim()),
+          h('label', {}, '2. Enter the code it shows'), h('div', { class: 'row' }, code,
+            h('button', { class: 'primary', onclick: async () => {
+              try {
+                const r = await api('POST', '/auth/mfa/enable', { code: code.value });
+                S.me.mfaEnabled = true;
+                card.replaceChildren(title, h('div', { class: 'notice' }, 'Two-factor authentication is on. Save these recovery codes somewhere safe — each works once if you lose your phone. They won\'t be shown again.'),
+                  h('pre', { class: 'json' }, r.recoveryCodes.join('\n')),
+                  h('button', { onclick: () => route() }, 'Done'));
+              } catch (e) { toast(e.message, true); }
+            } }, 'Turn on')));
+        code.focus();
+      } catch (e) { toast(e.message, true); }
+    } }, 'Set up two-factor authentication'));
+  return card;
+}
+
 async function settingsPage() {
   const isAdmin = S.me.role === 'admin';
   const cur = h('input', { type: 'password', autocomplete: 'current-password' });
@@ -1138,7 +1208,10 @@ async function settingsPage() {
       try { await api('POST', '/auth/password', { currentPassword: cur.value, newPassword: nw.value }); toast('Password changed — please sign in again'); location.hash = '#/login'; }
       catch (e) { toast(e.message, true); }
     } }, 'Change password')));
-  const content = [h('h1', {}, 'Settings'), pwCard, await copilotSettingsCard(isAdmin)];
+  const content = [h('h1', {}, 'Settings'), h('div', { class: 'grid2', style: { alignItems: 'start', maxWidth: '1100px' } }, pwCard, mfaCard())];
+  const blocked = S.setup && S.setup.requireMfa && S.me.authSource === 'local' && !S.me.mfaEnabled;
+  if (blocked) { shell('settings', h('div', { class: 'page' }, ...content)); return; }
+  content.push(await copilotSettingsCard(isAdmin));
 
   if (isAdmin) {
     const [users, audit] = await Promise.all([api('GET', '/users'), api('GET', '/audit?limit=200')]);
@@ -1153,13 +1226,20 @@ async function settingsPage() {
           catch (e) { toast(e.message, true); }
         } }, 'Add user'))),
       h('table', {},
-        h('tr', {}, h('th', {}, 'Email'), h('th', {}, 'Role'), h('th', {}, 'Status'), h('th', {}, 'Created'), h('th', {}, '')),
+        h('tr', {}, h('th', {}, 'Email'), h('th', {}, 'Role'), h('th', {}, 'Sign-in'), h('th', {}, 'Status'), h('th', {}, 'Created'), h('th', {}, '')),
         users.map((u) => h('tr', {},
-          h('td', {}, u.email), h('td', {}, u.role), h('td', {}, u.disabled ? statusBadge('disabled') : h('span', { class: 'badge on' }, 'active')),
+          h('td', {}, u.email), h('td', {}, u.role),
+          h('td', {}, u.authSource === 'oidc' ? 'SSO' : (u.mfaEnabled ? 'password + MFA' : 'password')),
+          h('td', {}, u.disabled ? statusBadge('disabled') : h('span', { class: 'badge on' }, 'active')),
           h('td', {}, fmtTime(u.createdAt)),
-          h('td', {}, u.id === S.me.id ? '' : h('button', { class: 'small', onclick: async () => {
-            try { await api('POST', `/users/${u.id}/disable`, { disabled: !u.disabled }); route(); } catch (e) { toast(e.message, true); }
-          } }, u.disabled ? 'Enable' : 'Disable'))))),
+          h('td', {}, u.id === S.me.id ? '' : h('div', { class: 'row' },
+            h('button', { class: 'small', onclick: async () => {
+              try { await api('POST', `/users/${u.id}/disable`, { disabled: !u.disabled }); route(); } catch (e) { toast(e.message, true); }
+            } }, u.disabled ? 'Enable' : 'Disable'),
+            u.mfaEnabled ? h('button', { class: 'small', title: 'For a user who lost their phone and recovery codes', onclick: async () => {
+              if (!confirm(`Reset two-factor authentication for ${u.email}? They'll need to set it up again.`)) return;
+              try { await api('POST', `/users/${u.id}/reset-mfa`); toast('MFA reset'); route(); } catch (e) { toast(e.message, true); }
+            } }, 'Reset MFA') : null))))),
       h('h1', { style: { marginTop: '28px' } }, 'Audit log', h('span', { class: 'help' }, 'Most recent 200 events (append-only)')),
       h('table', {},
         h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Actor'), h('th', {}, 'Action'), h('th', {}, 'Target'), h('th', {}, 'Detail'), h('th', {}, 'IP')),
@@ -1176,12 +1256,13 @@ async function route() {
   try {
     if (!S.me) {
       const setup = await api('GET', '/setup');
+      S.setup = setup;
       if (setup.needsSetup) return authPage('setup');
       if (path !== '/login') {
         try { S.me = (await api('GET', '/auth/me')).user; } catch (_) { return; }
-      } else return authPage('login');
+      } else return authPage('login', params);
     }
-    if (path === '/login') { S.me = null; return authPage('login'); }
+    if (path === '/login') { S.me = null; return authPage('login', params); }
     if (!S.nodeTypes.length) S.nodeTypes = await api('GET', '/node-types');
     if (path.startsWith('/workflow/')) return await editorPage(path.slice('/workflow/'.length));
     if (path === '/executions') return await executionsPage(params);
