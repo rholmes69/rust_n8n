@@ -276,6 +276,7 @@ pub fn tools(allow_run: bool) -> Vec<Value> {
             obj(json!({ "from": { "type": "string" }, "to": { "type": "string" } }), &["from", "to"]),
         ),
         tool("rename_workflow", "Rename the workflow.", obj(json!({ "name": { "type": "string" } }), &["name"])),
+        tool("list_workflows", "Other saved workflows (id, name, active, whether they can be called as a sub-workflow).", obj(json!({}), &[])),
         tool("list_credentials", "Stored credentials (id, name, type) that nodes can reference. Secrets are never shown.", obj(json!({}), &[])),
         tool(
             "get_executions",
@@ -317,6 +318,7 @@ pub fn node_reference() -> String {
                     "fields" => format!("{name}(list of {{name,value}})"),
                     "boolean" => format!("{name}(bool)"),
                     "credential" => format!("{name}(credential id{})", p["credentialType"].as_str().map(|t| format!(" of type {t}")).unwrap_or_default()),
+                    "workflow" => format!("{name}(workflow name or id)"),
                     "code" => format!("{name}(Rhai script)"),
                     "json" => format!("{name}(JSON text)"),
                     "number" => format!("{name}(number)"),
@@ -351,8 +353,8 @@ impl Session {
                 v
             }).collect::<Vec<_>>(),
             "connections": self.wf.connections.iter().map(|c| {
-                let label = nodes::describe(&self.wf.node(&c.source).map(|n| n.node_type.clone()).unwrap_or_default())
-                    .and_then(|d| d["outputs"].get(c.source_output).and_then(|o| o.as_str()).map(String::from))
+                let label = self.wf.node(&c.source)
+                    .and_then(|n| nodes::node_outputs(n).get(c.source_output).cloned())
                     .unwrap_or_else(|| c.source_output.to_string());
                 json!({ "from": name_of(&c.source), "output": label, "to": name_of(&c.target), "input": c.target_input })
             }).collect::<Vec<_>>(),
@@ -380,11 +382,9 @@ impl Session {
         (1..).map(|i| format!("{base} {i}")).find(|c| !names.contains(c.as_str())).unwrap()
     }
 
-    fn output_index(node_type: &str, out: Option<&Value>) -> Result<usize> {
-        let outs: Vec<String> = nodes::describe(node_type)
-            .and_then(|d| d["outputs"].as_array())
-            .map(|a| a.iter().filter_map(|o| o.as_str().map(String::from)).collect())
-            .unwrap_or_else(|| vec!["main".into()]);
+    fn output_index(node: &Node, out: Option<&Value>) -> Result<usize> {
+        let node_type = &node.node_type;
+        let outs = nodes::node_outputs(node);
         let idx = match out {
             None | Some(Value::Null) => 0,
             Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
@@ -409,7 +409,7 @@ impl Session {
         let mut p = match after {
             Some((i, out)) => {
                 let n = &self.wf.nodes[i];
-                let outs = nodes::output_count(&n.node_type) as f64;
+                let outs = nodes::node_outputs(n).len().max(1) as f64;
                 [n.position[0] + 270.0, n.position[1] + (out as f64 - (outs - 1.0) / 2.0) * 140.0]
             }
             None if self.wf.nodes.is_empty() => [120.0, 200.0],
@@ -458,6 +458,7 @@ impl Session {
                     Value::String(hit.to_string())
                 }
                 ("credential", Value::String(s)) => Value::String(self.resolve_credential(s, def["credentialType"].as_str())?),
+                ("workflow", Value::String(s)) => Value::String(self.resolve_workflow(s)?),
                 ("json", Value::String(_)) | ("code", Value::String(_)) | ("string", Value::String(_)) => v.clone(),
                 ("json", other) => Value::String(serde_json::to_string_pretty(other)?),
                 (_, other) => Value::String(as_text(other)),
@@ -465,6 +466,23 @@ impl Session {
             out.insert(k.clone(), val);
         }
         Ok(out)
+    }
+
+    /// Accepts a workflow id or name.
+    fn resolve_workflow(&self, s: &str) -> Result<String> {
+        if s.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let wfs = self.state.db.list_workflows()?;
+        let w = wfs
+            .iter()
+            .find(|w| w.id == s.trim())
+            .or_else(|| wfs.iter().find(|w| w.name.eq_ignore_ascii_case(s.trim())))
+            .ok_or_else(|| anyhow!("no workflow '{s}' (list_workflows shows them)"))?;
+        if w.id == self.wf.id {
+            bail!("a workflow can't execute itself");
+        }
+        Ok(w.id.clone())
     }
 
     /// Accepts a credential id or name.
@@ -511,7 +529,7 @@ impl Session {
                 let after = match a.get("after").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
                     Some(n) => {
                         let i = self.find(n)?;
-                        let out = Self::output_index(&self.wf.nodes[i].node_type, a.get("after_output"))?;
+                        let out = Self::output_index(&self.wf.nodes[i], a.get("after_output"))?;
                         if desc["inputs"].as_u64().unwrap_or(1) == 0 {
                             bail!("{t} is a trigger and can't have an input; add it without `after`");
                         }
@@ -577,7 +595,7 @@ impl Session {
                 if f == t {
                     bail!("a node can't connect to itself");
                 }
-                let out = Self::output_index(&self.wf.nodes[f].node_type, a.get("from_output"))?;
+                let out = Self::output_index(&self.wf.nodes[f], a.get("from_output"))?;
                 let inputs = nodes::describe(&self.wf.nodes[t].node_type).and_then(|d| d["inputs"].as_u64()).unwrap_or(1) as usize;
                 let input = a.get("to_input").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if inputs == 0 {
@@ -610,6 +628,18 @@ impl Session {
                 }
                 self.wf.name = n.clone();
                 Ok((format!("workflow renamed to '{n}'"), true))
+            }
+            "list_workflows" => {
+                let list: Vec<Value> = self
+                    .state
+                    .db
+                    .list_workflows()?
+                    .into_iter()
+                    .filter(|w| w.id != self.wf.id)
+                    .map(|w| json!({ "id": w.id, "name": w.name, "active": w.active,
+                                     "callable": w.nodes.iter().any(|n| n.node_type == "workflowTrigger") }))
+                    .collect();
+                Ok((if list.is_empty() { "no other workflows".into() } else { json!(list).to_string() }, false))
             }
             "list_credentials" => {
                 let list: Vec<Value> = self.state.db.list_credentials()?.into_iter().map(|c| json!({ "id": c["id"], "name": c["name"], "type": c["type"] })).collect();
@@ -659,7 +689,7 @@ impl Session {
                     x if x.is_empty() => None,
                     x => Some(self.wf.nodes[self.find(&x)?].id.clone()),
                 };
-                let req = RunRequest { workflow: self.wf.clone(), mode: "copilot".into(), start_node: start, trigger_items: None };
+                let req = RunRequest { workflow: self.wf.clone(), mode: "copilot".into(), start_node: start, trigger_items: None, depth: 0 };
                 let res = engine::run_and_record(&self.state, req, &self.actor).await;
                 let runs = serde_json::to_value(&res.node_runs)?;
                 Ok((
@@ -785,6 +815,10 @@ Rules:\n\
   (`for i in 0..items.len() {{ items[i].total = items[i].qty * 2; }}`) because loop variables are copies; object map \
   literals are `#{{a: 1}}`; build arrays with `let out = []; out.push(x);`; a missing property is `()`; the last \
   expression (an array) is the result.\n\
+- Switch: set `value`, `operation` and `rules` (each rule's name becomes an output, its value is compared); \
+  connect from the rule's name or \"fallback\". Loop Over Items (splitInBatches): process items from its 'loop' output and \
+  connect the last node of the loop back into it; results leave on 'done'. Reuse logic with Execute Workflow \
+  (workflowId = another workflow's name) — the called workflow needs a workflowTrigger.\n\
 - Schedule cron has 6 fields: sec min hour day month weekday, e.g. \"0 0 8 * * Mon-Fri\".\n\
 - Your edits change the editor's draft; the user saves with Save. You can't save, activate or delete the workflow.\n\
 - To debug, read get_executions / get_execution{run}. Run results show item counts and field names{data}.\n\n\
@@ -939,6 +973,7 @@ fn describe(name: &str, a: &Value) -> String {
         "get_workflow" => "👀 read workflow".into(),
         "list_node_types" => "📖 node reference".into(),
         "list_credentials" => "🔑 list credentials".into(),
+        "list_workflows" => "📚 list workflows".into(),
         "get_executions" => "📜 recent executions".into(),
         "get_execution" => "🔍 inspect execution".into(),
         other => other.to_string(),

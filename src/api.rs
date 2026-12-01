@@ -489,7 +489,7 @@ async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
     let mut wf = req.workflow.unwrap_or(saved.clone());
     wf.id = saved.id;
     wf.validate().map_err(bad)?;
-    let run = RunRequest { workflow: wf, mode: "manual".into(), start_node: req.start_node, trigger_items: None };
+    let run = RunRequest { workflow: wf, mode: "manual".into(), start_node: req.start_node, trigger_items: None, depth: 0 };
     let actor = format!("{} ({})", auth.user.email, auth.ip.unwrap_or_default());
     let res = engine::run_and_record(&st, run, &actor).await;
     Ok(Json(json!(res)))
@@ -739,7 +739,7 @@ async fn webhook(
     let item = json!({ "headers": hdrs, "query": query, "body": body_json, "method": method.as_str(), "path": path });
 
     let actor = format!("webhook ({})", ip.unwrap_or_default());
-    let req = RunRequest { workflow: wf, mode: "webhook".into(), start_node: Some(node.id.clone()), trigger_items: Some(vec![item]) };
+    let req = RunRequest { workflow: wf, mode: "webhook".into(), start_node: Some(node.id.clone()), trigger_items: Some(vec![item]), depth: 0 };
     let respond = node.parameters.get("responseMode").and_then(|v| v.as_str()).unwrap_or("lastNode");
     if respond == "onReceived" {
         let st2 = st.clone();
