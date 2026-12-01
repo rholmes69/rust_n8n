@@ -642,7 +642,26 @@ fn credential_type_list() -> Value {
         {"type": "slackWebhook", "displayName": "Slack incoming webhook", "fields": [
             {"name": "url", "label": "Webhook URL (https://hooks.slack.com/…)", "secret": true}]},
         {"type": "slackBot", "displayName": "Slack bot token", "fields": [
-            {"name": "token", "label": "Bot token (xoxb-…)", "secret": true}]}
+            {"name": "token", "label": "Bot token (xoxb-…)", "secret": true}]},
+        {"type": "postgres", "displayName": "PostgreSQL", "fields": [
+            {"name": "host", "label": "Host"}, {"name": "port", "label": "Port (5432)"}, {"name": "database", "label": "Database"},
+            {"name": "username", "label": "User"}, {"name": "password", "label": "Password", "secret": true},
+            {"name": "tls", "label": "TLS: on (verify certificate) or off"}]},
+        {"type": "mysql", "displayName": "MySQL / MariaDB", "fields": [
+            {"name": "host", "label": "Host"}, {"name": "port", "label": "Port (3306)"}, {"name": "database", "label": "Database"},
+            {"name": "username", "label": "User"}, {"name": "password", "label": "Password", "secret": true},
+            {"name": "tls", "label": "TLS: on or off"}]},
+        {"type": "mssql", "displayName": "Microsoft SQL Server", "fields": [
+            {"name": "host", "label": "Host"}, {"name": "port", "label": "Port (1433)"}, {"name": "database", "label": "Database"},
+            {"name": "username", "label": "User (SQL login, or DOMAIN\\user / blank for Windows auth when n8r runs on Windows)"},
+            {"name": "password", "label": "Password", "secret": true},
+            {"name": "tls", "label": "TLS: on (verify), trust (accept self-signed) or off"}]},
+        {"type": "sftp", "displayName": "SFTP", "fields": [
+            {"name": "host", "label": "Host"}, {"name": "port", "label": "Port (22)"}, {"name": "username", "label": "User"},
+            {"name": "password", "label": "Password (or use a key)", "secret": true},
+            {"name": "privateKey", "label": "Private key (OpenSSH/PEM/PuTTY)", "secret": true, "multiline": true},
+            {"name": "passphrase", "label": "Key passphrase", "secret": true},
+            {"name": "hostKey", "label": "Server host key fingerprint (SHA256:…) — leave blank once to see it"}]}
     ])
 }
 

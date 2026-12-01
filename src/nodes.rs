@@ -201,6 +201,38 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "sql", "displayName": "SQL Database", "group": "action", "color": "#336791",
+                "description": "Runs a parameterised query on PostgreSQL, MySQL/MariaDB or Microsoft SQL Server.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "Database credential", "kind": "credential", "credentialTypes": ["postgres","mysql","mssql"], "default": ""},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "select", "options": ["select","execute"],
+                     "help": "select returns rows; execute (INSERT/UPDATE/DELETE…) returns rowsAffected."},
+                    {"name": "query", "label": "SQL", "kind": "code", "default": "SELECT * FROM patients WHERE id = $1",
+                     "help": "Placeholders: PostgreSQL $1, $2…  ·  MySQL ?  ·  SQL Server @P1, @P2…  The SQL text is used as written (expressions are NOT substituted into it) — pass values as parameters so they can't inject SQL."},
+                    {"name": "params", "label": "Parameters (in order)", "kind": "fields", "default": [],
+                     "help": "Name is only a label; values may use expressions, e.g. {{ $json.id }}."},
+                    {"name": "mode", "label": "Run", "kind": "options", "default": "each", "options": ["each","once"],
+                     "help": "each: once per incoming item. once: one run using the first item."},
+                    {"name": "maxRows", "label": "Max rows", "kind": "number", "default": 1000}
+                ]
+            }),
+            json!({
+                "type": "sftp", "displayName": "SFTP", "group": "action", "color": "#2f4f4f",
+                "description": "Lists, downloads, uploads, moves or deletes files on an SFTP server.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "SFTP credential", "kind": "credential", "credentialType": "sftp", "default": ""},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "list", "options": ["list","download","upload","rename","delete","mkdir"]},
+                    {"name": "path", "label": "Path", "kind": "string", "default": "/", "placeholder": "/outbound/{{ $json.name }}"},
+                    {"name": "pattern", "label": "File name filter (list)", "kind": "string", "default": "", "placeholder": "*.csv"},
+                    {"name": "newPath", "label": "New path (rename)", "kind": "string", "default": ""},
+                    {"name": "content", "label": "Content (upload)", "kind": "text", "default": ""},
+                    {"name": "encoding", "label": "Content encoding", "kind": "options", "default": "text", "options": ["text","base64"],
+                     "help": "Download: text returns UTF-8 text (binary files come back as base64). Upload: how Content is encoded."}
+                ]
+            }),
+            json!({
                 "type": "noOp", "displayName": "No Operation", "group": "action", "color": "#b0b0b0",
                 "description": "Passes items through unchanged.",
                 "inputs": 1, "outputs": ["main"], "parameters": []
@@ -368,6 +400,8 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
             Ok(vec![items])
         }
         "sendEmail" => exec_send_email(ctx, input).await.map(|i| vec![i]),
+        "sql" => exec_sql(ctx, input).await.map(|i| vec![i]),
+        "sftp" => exec_sftp(ctx, input).await.map(|i| vec![i]),
         "teams" => exec_teams(ctx, input).await.map(|i| vec![i]),
         "slack" => exec_slack(ctx, input).await.map(|i| vec![i]),
         "webhook" | "workflowTrigger" | "errorTrigger" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
@@ -659,6 +693,62 @@ async fn exec_slack(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
             bail!("the message is empty");
         }
         out.push(crate::messaging::post_slack(ctx.state, &t, &cred, &ctx.param_str("channel", item, i)?, &text, ctx.workflow.settings.contains_phi).await?);
+    }
+    Ok(out)
+}
+
+async fn exec_sql(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let (t, cred) = credential_of(ctx, &["postgres", "mysql", "mssql"])?;
+    let sql = expr::value_to_string(&ctx.raw("query"));
+    if sql.trim().is_empty() {
+        bail!("the SQL is empty");
+    }
+    let select = expr::value_to_string(&ctx.raw("operation")) != "execute";
+    let max_rows = ctx.param_f64("maxRows", &json!({}), 0).unwrap_or(1000.0).clamp(1.0, 10_000.0) as usize;
+    let mut items = each_item(input);
+    if expr::value_to_string(&ctx.raw("mode")) == "once" {
+        items.truncate(1);
+    }
+    let mut out = vec![];
+    for (i, item) in items.iter().enumerate() {
+        let params: Vec<Value> = match ctx.param("params", item, i)? {
+            Value::Array(a) => a.iter().map(|f| f["value"].clone()).collect(),
+            _ => vec![],
+        };
+        let req = crate::data::SqlRequest { sql: sql.clone(), params, select, max_rows };
+        out.extend(crate::data::run_sql(ctx.state, &t, &cred, &req, ctx.workflow.settings.contains_phi).await?);
+    }
+    Ok(out)
+}
+
+async fn exec_sftp(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let (_, cred) = credential_of(ctx, &["sftp"])?;
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let sftp = crate::data::sftp_connect(ctx.state, &cred, ctx.workflow.settings.contains_phi).await?;
+    let text = expr::value_to_string(&ctx.raw("encoding")) != "base64";
+    let mut out = vec![];
+    for (i, item) in each_item(input).iter().enumerate() {
+        let path = ctx.param_str("path", item, i)?;
+        let s = &sftp.session;
+        match op.as_str() {
+            "list" => out.extend(sftp.list(&path, &ctx.param_str("pattern", item, i)?).await?),
+            "download" => out.push(sftp.download(&path, text).await?),
+            "upload" => out.push(sftp.upload(&path, &ctx.param_str("content", item, i)?, !text).await?),
+            "rename" => {
+                let to = ctx.param_str("newPath", item, i)?;
+                s.rename(path.clone(), to.clone()).await.map_err(|e| anyhow!("SFTP rename: {e}"))?;
+                out.push(json!({ "path": path, "newPath": to, "renamed": true }));
+            }
+            "delete" => {
+                s.remove_file(path.clone()).await.map_err(|e| anyhow!("SFTP delete {path}: {e}"))?;
+                out.push(json!({ "path": path, "deleted": true }));
+            }
+            "mkdir" => {
+                s.create_dir(path.clone()).await.map_err(|e| anyhow!("SFTP mkdir {path}: {e}"))?;
+                out.push(json!({ "path": path, "created": true }));
+            }
+            other => bail!("unknown operation '{other}'"),
+        }
     }
     Ok(out)
 }

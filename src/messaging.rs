@@ -156,7 +156,7 @@ pub async fn post_slack(state: &AppState, cred_type: &str, cred: &Value, channel
 trait Io: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug> Io for T {}
 
-fn tls_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>> {
+pub fn tls_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>> {
     use tokio_rustls::rustls;
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

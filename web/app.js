@@ -487,7 +487,7 @@ function paramInput(node, p) {
         cur ? h('button', { class: 'small', style: { marginTop: '6px' }, onclick: () => { location.hash = '#/workflow/' + cur; } }, 'Open that workflow') : null);
     }
     case 'credential': {
-      const opts = S.creds.filter((c) => !p.credentialType || c.type === p.credentialType);
+      const opts = S.creds.filter((c) => (!p.credentialType || c.type === p.credentialType) && (!p.credentialTypes || p.credentialTypes.includes(c.type)));
       return h('select', { onchange: (e) => set(e.target.value) },
         h('option', { value: '' }, '— none —'),
         opts.map((c) => h('option', { value: c.id, selected: c.id === cur ? 'selected' : null }, `${c.name} (${c.type})`)));
@@ -1090,7 +1090,9 @@ async function credentialsPage() {
     const drawFields = () => {
       const t = types.find((x) => x.type === type);
       fieldsBox.replaceChildren(...t.fields.flatMap((f) => {
-        inputs[f.name] = h('input', { type: f.secret ? 'password' : 'text', autocomplete: 'off', placeholder: existing ? '(re-enter value)' : '' });
+        inputs[f.name] = f.multiline
+          ? h('textarea', { rows: 4, autocomplete: 'off', placeholder: existing ? '(re-enter value)' : '', spellcheck: 'false' })
+          : h('input', { type: f.secret ? 'password' : 'text', autocomplete: 'off', placeholder: existing ? '(re-enter value)' : '' });
         return [h('label', {}, f.label), inputs[f.name]];
       }));
     };
