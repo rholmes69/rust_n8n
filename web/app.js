@@ -164,6 +164,7 @@ async function workflowsPage() {
   } });
   shell('workflows', h('div', { class: 'page' },
     h('h1', {}, 'Workflows', h('span', { class: 'spacer' }), fileIn,
+      h('button', { onclick: templateGallery }, '🧩 From template'),
       h('button', { onclick: () => fileIn.click() }, 'Import JSON'),
       h('button', { class: 'primary', onclick: create }, '+ New workflow')),
     list.length === 0 ? h('div', { class: 'card empty' }, 'No workflows yet. Create one to get started.') :
@@ -180,6 +181,24 @@ async function workflowsPage() {
             h('td', {}, h('span', { class: 'help' }, w.myRole), ' ',
               w.myRole === 'owner' ? h('button', { class: 'small danger', onclick: (e) => { e.stopPropagation(); del(w); } }, 'Delete') : null));
         }))));
+}
+
+async function templateGallery() {
+  const list = await api('GET', '/templates');
+  const close = () => overlay.remove();
+  const overlay = h('div', { class: 'modal-bg', onclick: (e) => { if (e.target === overlay) close(); } },
+    h('div', { class: 'modal' },
+      h('h2', { style: { marginTop: 0 } }, '🧩 Start from a template', h('span', { class: 'spacer' }), h('button', { class: 'small', onclick: close }, '✕')),
+      h('div', { class: 'help', style: { marginBottom: '12px' } }, 'Reviewed starting points. After creating, add your credentials and replace placeholder values (group IDs, table names, URLs).'),
+      h('div', { class: 'tpl-grid' }, list.map((t) => h('div', { class: 'tpl' },
+        h('b', {}, t.name), t.containsPhi ? h('span', { class: 'badge phi', style: { marginLeft: '6px' } }, '🛡 PHI') : null,
+        h('div', { class: 'help', style: { margin: '6px 0' } }, t.description),
+        h('div', { class: 'help' }, `${t.nodes} nodes · needs: ${t.credentials.length ? t.credentials.join(', ') : 'no credentials'}`),
+        h('div', { style: { marginTop: '6px' } }, (t.tags || []).map((g) => h('span', { class: 'badge', style: { marginRight: '4px' } }, g))),
+        h('button', { class: 'primary small', style: { marginTop: '10px' }, onclick: async () => {
+          try { const wf = await api('POST', `/templates/${t.id}/use`); close(); location.hash = '#/workflow/' + wf.id; } catch (e) { toast(e.message, true); }
+        } }, 'Use this template'))))));
+  document.body.append(overlay);
 }
 
 // ------------------------------------------------------------------ editor
@@ -994,6 +1013,151 @@ async function cpSend(raw) {
   }
 }
 
+// ------------------------------------------------------------------ local speech (Whisper) for the Copilot
+// Audio is captured with Web Audio, turned into 16 kHz WAV here, and sent to n8r, which passes it to the
+// configured local Whisper server. Nothing goes to a browser vendor's cloud.
+const VOICE = { rec: null, handsFree: false, followUntil: 0, busy: false };
+const WAKE = /^(hey |ok |okay )?(co-?pilot|copilot|n8r|n 8 r|n eight r|and eight are|nate are)[,.!?\s]*/i;
+
+class MicRecorder {
+  constructor(onChunk) { this.onChunk = onChunk; }
+  async start() {
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    this.rate = this.ctx.sampleRate;
+    this.src = this.ctx.createMediaStreamSource(this.stream);
+    this.proc = this.ctx.createScriptProcessor(4096, 1, 1);
+    this.proc.onaudioprocess = (e) => this.onChunk(new Float32Array(e.inputBuffer.getChannelData(0)));
+    this.src.connect(this.proc); this.proc.connect(this.ctx.destination);
+  }
+  stop() {
+    try { this.proc.disconnect(); this.src.disconnect(); this.stream.getTracks().forEach((t) => t.stop()); this.ctx.close(); } catch (_) { /* already stopped */ }
+  }
+}
+
+const rms = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; return Math.sqrt(s / a.length); };
+
+/** Float32 chunks at `rate` → 16 kHz mono 16-bit WAV. */
+function toWav(chunks, rate) {
+  const len = chunks.reduce((n, c) => n + c.length, 0);
+  const all = new Float32Array(len); let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.length; }
+  const outLen = Math.floor(len * 16000 / rate);
+  const buf = new ArrayBuffer(44 + outLen * 2); const v = new DataView(buf);
+  const w = (p, s) => { for (let i = 0; i < s.length; i++) v.setUint8(p + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + outLen * 2, true); w(8, 'WAVE'); w(12, 'fmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, outLen * 2, true);
+  for (let i = 0; i < outLen; i++) {
+    const x = i * rate / 16000; const j = Math.floor(x); const f = x - j;
+    const s = (all[j] || 0) * (1 - f) + (all[j + 1] || 0) * f;
+    v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 0x7fff, true);
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+async function transcribeWav(blob) {
+  const r = await fetch('/api/copilot/transcribe', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'audio/wav', 'x-n8r-csrf': '1' }, body: blob });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || 'transcription failed');
+  return (d.text || '').trim();
+}
+
+/** Simple voice-activity detector: calls onSegment(chunks) for each utterance. */
+function makeVad(onSegment, { maxSecs = 30, silenceSecs = 1.0, onLevel } = {}) {
+  let floor = 0.01, speaking = false, quiet = 0, seg = [], pre = [], heard = 0;
+  return (chunk, rate) => {
+    const level = rms(chunk);
+    if (onLevel) onLevel(level);
+    if (!speaking) floor = floor * 0.95 + level * 0.05;
+    const loud = level > Math.max(0.02, floor * 3);
+    const secs = chunk.length / rate;
+    if (!speaking) {
+      pre.push(chunk); if (pre.length > 3) pre.shift();
+      if (loud) { speaking = true; seg = [...pre]; quiet = 0; heard = 0; }
+      return;
+    }
+    seg.push(chunk);
+    if (loud) { quiet = 0; heard += secs; } else quiet += secs;
+    const total = seg.reduce((n, c) => n + c.length, 0) / rate;
+    if ((quiet >= silenceSecs && heard > 0.3) || total >= maxSecs) {
+      speaking = false; pre = [];
+      const done = seg; seg = [];
+      if (heard > 0.3) onSegment(done);
+    }
+  };
+}
+
+function voiceStatus(text) {
+  if (E && E.cpVoice && document.body.contains(E.cpVoice)) E.cpVoice.textContent = text || '';
+}
+
+/** Push-to-talk: record one request, stop on silence, transcribe, send. */
+async function voiceOnce() {
+  if (VOICE.rec) { VOICE.rec.stop(); VOICE.rec = null; voiceStatus(''); return; }
+  let rec;
+  const finish = async (chunks) => {
+    rec.stop(); VOICE.rec = null;
+    voiceStatus('Transcribing…');
+    try {
+      const text = (await transcribeWav(toWav(chunks, rec.rate))).replace(WAKE, '').trim();
+      voiceStatus('');
+      if (text) cpSend(text); else cpLine('warn', 'Didn\'t catch that.');
+    }
+    catch (e) { voiceStatus(''); cpLine('error', e.message); }
+  };
+  const vad = makeVad((chunks) => finish(chunks), { silenceSecs: 1.2 });
+  rec = new MicRecorder((c) => vad(c, rec.rate));
+  try { await rec.start(); VOICE.rec = rec; voiceStatus('🎤 Listening… (stops when you pause, click 🎤 to cancel)'); }
+  catch (e) { cpLine('error', 'Microphone: ' + e.message); }
+}
+
+/** What a hands-free utterance means (port of RustCut's hands_free). */
+function heard(text, following) {
+  const plain = text.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/\b(stop listening|go to sleep|hands free off|goodbye copilot)\b/.test(plain)) return { kind: 'sleep' };
+  const m = text.trim().match(WAKE);
+  let rest;
+  if (m) rest = text.trim().slice(m[0].length);
+  else if (following) rest = text.trim();
+  else return { kind: 'ignore' };
+  rest = rest.replace(/^[,.!?\s]+/, '').trim();
+  const r = rest.toLowerCase().replace(/[^a-z]/g, '');
+  if (!r) return m ? { kind: 'wake' } : { kind: 'ignore' };
+  if (['thatsall', 'thanks', 'thankyou', 'nevermind', 'thatsit', 'allgood', 'imdone'].includes(r)) return { kind: 'done' };
+  return { kind: 'command', text: rest };
+}
+
+async function toggleHandsFree(on) {
+  if (!on) { if (VOICE.rec) VOICE.rec.stop(); VOICE.rec = null; VOICE.handsFree = false; voiceStatus(''); return; }
+  let rec;
+  const vad = makeVad(async (chunks) => {
+    if (window.speechSynthesis && speechSynthesis.speaking) return; // don't hear ourselves
+    let text;
+    try { text = await transcribeWav(toWav(chunks, rec.rate)); } catch (e) { cpLine('error', e.message); return; }
+    if (!text) return;
+    const cp = cpState();
+    if (cp.busy) {
+      if (/\b(stop|cancel|never mind|wait)\b/i.test(text) && cp.abort) cp.abort.abort();
+      return;
+    }
+    const h2 = heard(text, Date.now() < VOICE.followUntil);
+    if (h2.kind === 'sleep') { toggleHandsFree(false); renderSide(); cpLine('tool', '👂 Hands-free off'); return; }
+    if (h2.kind === 'wake') { VOICE.followUntil = Date.now() + 8000; voiceStatus('💬 Go ahead — no need to say "Copilot"'); return; }
+    if (h2.kind === 'done') { VOICE.followUntil = 0; voiceStatus('👂 Say "Copilot, …"'); return; }
+    if (h2.kind === 'command') {
+      voiceStatus('👂 Working… say "Copilot, stop" to cancel');
+      await cpSend(h2.text);
+      VOICE.followUntil = Date.now() + 8000;
+      voiceStatus('💬 Go ahead — no need to say "Copilot"');
+      setTimeout(() => { if (Date.now() >= VOICE.followUntil && VOICE.handsFree) voiceStatus('👂 Say "Copilot, …"'); }, 8100);
+    }
+  }, { silenceSecs: 0.9, maxSecs: 20 });
+  rec = new MicRecorder((c) => vad(c, rec.rate));
+  try { await rec.start(); VOICE.rec = rec; VOICE.handsFree = true; voiceStatus('👂 Say "Copilot, …"'); }
+  catch (e) { VOICE.handsFree = false; cpLine('error', 'Microphone: ' + e.message); }
+}
+
 function cpMic(input) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const rec = new SR();
@@ -1026,8 +1190,11 @@ function renderCopilot() {
   E.cpInput = input;
   E.cpStatus = h('div', { class: 'cp-status hidden' });
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const mic = info.settings && info.settings.voiceInput && SR
-    ? h('button', { title: 'Speak a request (audio is processed by your browser\'s speech service)', onclick: () => cpMic(input) }, '🎤') : null;
+  const mic = info.speech
+    ? h('button', { title: 'Speak a request — transcribed by your local Whisper server (stops when you pause)', onclick: voiceOnce }, '🎤')
+    : (info.settings && info.settings.voiceInput && SR
+      ? h('button', { title: 'Speak a request (audio is processed by your browser\'s speech service)', onclick: () => cpMic(input) }, '🎤') : null);
+  E.cpVoice = h('div', { class: 'cp-voice' });
   const check = (label, key, title) => h('label', { class: 'switch cp-opt', title },
     h('input', { type: 'checkbox', checked: cp[key], onchange: (e) => { cp[key] = e.target.checked; } }), label);
   E.sideBody.replaceChildren(...[
@@ -1044,7 +1211,10 @@ function renderCopilot() {
     h('div', { class: 'cp-compose' }, input, mic),
     h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '12px', marginTop: '6px' } },
       check('Allow test runs', 'allowRun', 'Let the Copilot execute the draft to check its work (real HTTP calls happen)'),
-      check('Speak replies', 'speak', 'Read replies aloud with your browser\'s voice')),
+      check('Speak replies', 'speak', 'Read replies aloud with your browser\'s voice'),
+      info.speech ? h('label', { class: 'switch cp-opt', title: 'Always listening: say "Copilot, …". Right after a reply you can keep talking. Say "stop listening" to turn it off.' },
+        h('input', { type: 'checkbox', checked: VOICE.handsFree, onchange: (e) => toggleHandsFree(e.target.checked) }), '👂 Hands-free') : null),
+    E.cpVoice,
   ].filter(Boolean));
   if (cp.busy) cpSetStatus(cp.status);
   log.scrollTop = log.scrollHeight;
@@ -1196,6 +1366,9 @@ async function copilotSettingsCard(isAdmin) {
     h('div', { class: 'help' }, `Currently: ${info.label}`),
     h('label', {}, 'Model'), backend, local, cloud,
     ...cb('shareData', 'Let the model see item values from runs', 'Off: it sees only item counts and field names (recommended when workflows carry PHI).'),
+    h('label', {}, 'Speech-to-text server (local Whisper) — optional'), inp('whisperUrl', 'http://127.0.0.1:8080/inference  or  http://127.0.0.1:8000/v1/audio/transcriptions'),
+    h('label', {}, 'Whisper model (OpenAI-compatible servers)'), inp('whisperModel', 'whisper-1'),
+    h('div', { class: 'help' }, 'Enables 🎤 and 👂 hands-free in the Copilot with audio transcribed on your own server (whisper.cpp or faster-whisper). Audio isn\'t stored.'),
     ...cb('cloudBaa', 'The cloud provider is covered by a BAA', 'Allows the cloud Copilot on workflows tagged as containing PHI (item values are still never sent).'),
     ...cb('voiceInput', 'Show the 🎤 button', 'Uses the browser\'s speech recognition; Chrome and Edge send the audio to Google/Microsoft.'),
     h('div', { class: 'row', style: { marginTop: '12px' } },

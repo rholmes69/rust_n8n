@@ -151,3 +151,9 @@ svg.chart text.axis { font-size: 9px; fill: var(--muted); }
 .badge.phi { background: #ede9fe; color: #5b21b6; }
 .badge.waiting { background: #fef3c7; color: #92400e; }
 .stats { grid-template-columns: repeat(5, 1fr); }
+.modal-bg { position: fixed; inset: 0; background: rgba(15,23,42,.45); display: flex; align-items: flex-start; justify-content: center; padding: 50px 20px; z-index: 50; overflow: auto; }
+.modal { background: #fff; border-radius: 12px; padding: 20px 22px; width: min(1100px, 100%); }
+.modal h2 { display: flex; align-items: center; }
+.tpl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.tpl { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.cp-voice { font-size: 12px; color: var(--accent); min-height: 16px; margin-top: 4px; }

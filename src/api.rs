@@ -179,6 +179,9 @@ pub fn router(state: S) -> Router {
         .route("/copilot/settings", get(copilot_settings).put(update_copilot_settings))
         .route("/copilot/test", post(test_copilot))
         .route("/copilot/chat", post(copilot_chat))
+        .route("/copilot/transcribe", post(transcribe))
+        .route("/templates", get(list_templates))
+        .route("/templates/{id}/use", post(use_template))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
 
     Router::new()
@@ -1372,6 +1375,7 @@ fn copilot_info(st: &AppState) -> Value {
         "settings": s,
         "enabled": s.backend != "off",
         "label": label,
+        "speech": !s.whisper_url.trim().is_empty(),
         "hasKey": key.is_some(),
         "keySource": key.map(|k| k.1),
     })
@@ -1424,6 +1428,32 @@ async fn test_copilot(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
         Ok(m) => json!({ "ok": true, "message": m }),
         Err(e) => json!({ "ok": false, "message": format!("{e:#}") }),
     }))
+}
+
+/// Speech to text through the configured local Whisper server. Body: WAV audio.
+async fn transcribe(State(st): State<S>, auth: AuthUser, body: axum::body::Bytes) -> R<Json<Value>> {
+    if body.len() < 44 || &body[..4] != b"RIFF" {
+        return Err(bad("send a WAV recording"));
+    }
+    let secs = (body.len() as f64 - 44.0) / 32000.0; // 16 kHz mono 16-bit
+    let text = crate::ai::transcribe(&st, body.to_vec()).await.map_err(|e| bad(format!("{e:#}")))?;
+    // never log what was said (it may contain patient details) — only that it happened
+    st.audit(&auth.user.email, "copilot.transcribe", "speech", &format!("{secs:.1}s audio"), auth.ip.as_deref());
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn list_templates(_auth: AuthUser) -> Json<Value> {
+    Json(json!(crate::ai::template_list()))
+}
+
+async fn use_template(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Workflow>> {
+    let mut wf = crate::ai::instantiate(&id).map_err(|e| bad(e.to_string()))?;
+    wf.validate().map_err(bad)?;
+    st.db.save_workflow(&mut wf)?;
+    st.db.set_shares("workflow_shares", "workflow_id", &wf.id, &[(auth.user.id.clone(), "owner".into())])?;
+    st.db.add_version(&wf, &auth.user.email, &format!("from template {id}"))?;
+    st.audit(&auth.user.email, "workflow.create", &wf.id, &format!("{} (template {id})", wf.name), auth.ip.as_deref());
+    Ok(Json(wf))
 }
 
 /// Streams Copilot events as newline-delimited JSON until the request is done.

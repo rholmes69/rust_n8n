@@ -47,6 +47,10 @@ pub struct Settings {
     pub voice_input: bool,
     /// The cloud provider is covered by a BAA, so the Copilot may be used on PHI-tagged workflows.
     pub cloud_baa: bool,
+    /// Local speech-to-text server (whisper.cpp `/inference` or an OpenAI-compatible
+    /// `/v1/audio/transcriptions`). Empty = off.
+    pub whisper_url: String,
+    pub whisper_model: String,
 }
 
 impl Default for Settings {
@@ -60,6 +64,8 @@ impl Default for Settings {
             share_data: false,
             voice_input: false,
             cloud_baa: false,
+            whisper_url: String::new(),
+            whisper_model: "whisper-1".into(),
         }
     }
 }
@@ -84,6 +90,10 @@ impl Settings {
         }
         if self.ollama_model.trim().is_empty() || self.api_model.trim().is_empty() {
             bail!("model names can't be empty");
+        }
+        let w = self.whisper_url.trim();
+        if !w.is_empty() && !(w.starts_with("http://") || w.starts_with("https://")) {
+            bail!("the speech-to-text URL must start with http:// or https://");
         }
         Ok(())
     }
@@ -301,6 +311,12 @@ pub fn tools(allow_run: bool) -> Vec<Value> {
             "set_error_workflow",
             "Choose the workflow (it must start with an Error Trigger) that runs when this workflow fails in production; empty to clear.",
             obj(json!({ "workflow": { "type": "string", "description": "name or id" } }), &["workflow"]),
+        ),
+        tool("list_templates", "Ready-made, reviewed workflows (onboarding, offboarding, HL7 lab routing, ADT bed board, email triage, SFTP→SQL import, uptime monitor, failure alerts).", obj(json!({}), &[])),
+        tool(
+            "apply_template",
+            "Replace the (empty or nearly empty) draft with a template's nodes and connections. Only when the user asks to start from a template or the canvas is empty.",
+            obj(json!({ "id": { "type": "string" } }), &["id"]),
         ),
         tool("list_variables", "Instance variables usable as {{ $vars.KEY }} (keys and descriptions).", obj(json!({}), &[])),
         tool("list_workflows", "Other saved workflows (id, name, active, whether they can be called as a sub-workflow).", obj(json!({}), &[])),
@@ -685,6 +701,21 @@ impl Session {
                 self.wf.name = n.clone();
                 Ok((format!("workflow renamed to '{n}'"), true))
             }
+            "list_templates" => Ok((json!(crate::ai::template_list()).to_string(), false)),
+            "apply_template" => {
+                let t = crate::ai::instantiate(&s("id"))?;
+                let real = self.wf.nodes.iter().filter(|n| n.node_type != "manualTrigger").count();
+                if real > 1 {
+                    bail!("the canvas already has {real} nodes; ask the user before replacing them (or build the template's steps with add_node)");
+                }
+                self.wf.nodes = t.nodes;
+                self.wf.connections = t.connections;
+                if self.wf.name.trim().is_empty() || self.wf.name == "My workflow" {
+                    self.wf.name = t.name;
+                }
+                self.wf.settings.contains_phi |= t.settings.contains_phi;
+                Ok((format!("applied template; now fill in the credentials and placeholder values: {}", self.compact()), true))
+            }
             "set_error_workflow" => {
                 let w = s("workflow");
                 if w.is_empty() {
@@ -915,6 +946,9 @@ Rules:\n\
   values in the `params` list — never build SQL text from expressions), sftp (operation list|download|upload|rename|\
   delete|mkdir, path, pattern like *.csv). To process new files on a schedule: schedule → sftp list → loop → sftp \
   download → … → sftp rename into a done/ folder.\n\
+- AI node (type ai): operation summarize|classify (categories \"A, B, C\")|extract (fields list name→description)|prompt \
+  (instructions); text param is the input; result goes to $json.ai (or outputField). It uses the same model as you.\n\
+- Templates: list_templates / apply_template give a reviewed starting point for common IT and clinical flows.\n\
 - Schedule cron has 6 fields: sec min hour day month weekday, e.g. \"0 0 8 * * Mon-Fri\".\n\
 - Your edits change the editor's draft; the user saves with Save. You can't save, activate or delete the workflow.\n\
 - To debug, read get_executions / get_execution{run}. Run results show item counts and field names{data}.\n\n\
@@ -932,6 +966,47 @@ Current workflow ({active}):\n{wf}\n{sel}",
 // ------------------------------------------------------------------ model calls
 
 type Call = (String, String, Value);
+
+/// A plain completion (no tools) with the configured model — used by the AI node.
+/// `json_mode` asks the model for a JSON object. Returns (text, cost in USD).
+pub async fn complete(http: &reqwest::Client, backend: &Backend, messages: Vec<Value>, json_mode: bool) -> Result<(String, f64)> {
+    match backend {
+        Backend::OpenAi { url, key, model } => {
+            let mut body = json!({ "model": model, "messages": messages, "temperature": 0.1, "usage": { "include": true } });
+            if json_mode {
+                body["response_format"] = json!({ "type": "json_object" });
+            }
+            let r = http.post(format!("{url}/chat/completions")).bearer_auth(key).header("X-Title", "n8r AI node").timeout(Duration::from_secs(180)).json(&body).send().await.map_err(|e| anyhow!("the model API isn't reachable ({e})"))?;
+            let status = r.status();
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            if !status.is_success() {
+                bail!("model API HTTP {}: {}", status.as_u16(), v["error"]["message"].as_str().unwrap_or(""));
+            }
+            Ok((clean(v["choices"][0]["message"]["content"].as_str().unwrap_or("")), v["usage"]["cost"].as_f64().unwrap_or(0.0)))
+        }
+        Backend::Ollama { url, model } => {
+            let mut body = json!({ "model": model, "messages": messages, "stream": false, "think": false, "options": { "num_ctx": 16384, "temperature": 0.1 } });
+            if json_mode {
+                body["format"] = json!("json");
+            }
+            for attempt in 0..2 {
+                let r = http.post(format!("{url}/api/chat")).timeout(Duration::from_secs(300)).json(&body).send().await.map_err(|e| anyhow!("Ollama isn't reachable at {url} ({e})"))?;
+                let status = r.status();
+                let text = r.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    if text.contains("does not support thinking") && attempt == 0 {
+                        body.as_object_mut().unwrap().remove("think");
+                        continue;
+                    }
+                    bail!("Ollama: HTTP {}: {}", status.as_u16(), text.chars().take(300).collect::<String>());
+                }
+                let v: Value = serde_json::from_str(&text)?;
+                return Ok((clean(v["message"]["content"].as_str().unwrap_or("")), 0.0));
+            }
+            unreachable!()
+        }
+    }
+}
 
 /// One model turn: the assistant message (as it goes back into the history), its tool calls and the cost.
 async fn ask(http: &reqwest::Client, backend: &Backend, messages: Vec<Value>, tools: &[Value]) -> Result<(Value, Vec<Call>, f64)> {
@@ -1071,6 +1146,8 @@ fn describe(name: &str, a: &Value) -> String {
         "list_credentials" => "🔑 list credentials".into(),
         "list_workflows" => "📚 list workflows".into(),
         "list_variables" => "🔧 list variables".into(),
+        "list_templates" => "🧩 list templates".into(),
+        "apply_template" => format!("🧩 apply template '{}'", s("id")),
         "set_error_workflow" => format!("🚨 error workflow → '{}'", s("workflow")),
         "get_executions" => "📜 recent executions".into(),
         "get_execution" => "🔍 inspect execution".into(),

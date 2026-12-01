@@ -1,0 +1,226 @@
+{
+  "name": "Nightly claims file import (SFTP → SQL)",
+  "description": "Every night at 02:00: list new CSV files on the clearinghouse SFTP, load each row into SQL Server with a parameterised INSERT, move the file to /outbound/done, then post a summary. Adjust the table and columns.",
+  "tags": [
+    "data",
+    "SFTP",
+    "SQL",
+    "PHI"
+  ],
+  "settings": {
+    "containsPhi": true
+  },
+  "nodes": [
+    {
+      "id": "cron",
+      "name": "Every night 02:00",
+      "type": "schedule",
+      "position": [
+        80,
+        220
+      ],
+      "parameters": {
+        "cron": "0 0 2 * * *"
+      }
+    },
+    {
+      "id": "ls",
+      "name": "List new files",
+      "type": "sftp",
+      "position": [
+        320,
+        220
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "list",
+        "path": "/outbound",
+        "pattern": "*.csv"
+      },
+      "requiresCredential": "sftp",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000
+      }
+    },
+    {
+      "id": "loop",
+      "name": "Each file",
+      "type": "splitInBatches",
+      "position": [
+        560,
+        220
+      ],
+      "parameters": {
+        "batchSize": 1
+      }
+    },
+    {
+      "id": "get",
+      "name": "Download file",
+      "type": "sftp",
+      "position": [
+        800,
+        320
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "download",
+        "path": "{{ $json.path }}",
+        "encoding": "text"
+      },
+      "requiresCredential": "sftp",
+      "settings": {
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000
+      }
+    },
+    {
+      "id": "csv",
+      "name": "CSV to rows",
+      "type": "code",
+      "position": [
+        1040,
+        320
+      ],
+      "parameters": {
+        "code": "// Turns each downloaded CSV file into one item per row (first line = headers).\nlet out = [];\nfor it in items {\n    let lines = it.content.split(\"\\n\");\n    if lines.len() < 2 { continue; }\n    let header = lines[0].split(\",\");\n    for i in 1..lines.len() {\n        let line = lines[i];\n        line.trim();\n        if line == \"\" { continue; }\n        let cols = line.split(\",\");\n        let row = #{ file: it.path };\n        for j in 0..header.len() {\n            let key = header[j];\n            key.trim();\n            let val = if j < cols.len() { cols[j] } else { \"\" };\n            val.trim();\n            row[key] = val;\n        }\n        out.push(row);\n    }\n}\nout"
+      }
+    },
+    {
+      "id": "ins",
+      "name": "Insert rows",
+      "type": "sql",
+      "position": [
+        1280,
+        320
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "execute",
+        "query": "INSERT INTO dbo.claims_import (claim_id, member_id, amount, source_file) VALUES (@P1, @P2, @P3, @P4)",
+        "params": [
+          {
+            "name": "claim_id",
+            "value": "{{ $json.claim_id }}"
+          },
+          {
+            "name": "member_id",
+            "value": "{{ $json.member_id }}"
+          },
+          {
+            "name": "amount",
+            "value": "{{ $json.amount }}"
+          },
+          {
+            "name": "file",
+            "value": "{{ $json.file }}"
+          }
+        ],
+        "mode": "each"
+      },
+      "requiresCredential": "mssql"
+    },
+    {
+      "id": "one",
+      "name": "Once per file",
+      "type": "code",
+      "position": [
+        1520,
+        320
+      ],
+      "parameters": {
+        "code": "// keep a single item so the file is moved once\n[ #{ rows: items.len() } ]"
+      }
+    },
+    {
+      "id": "mv",
+      "name": "Move to done",
+      "type": "sftp",
+      "position": [
+        1760,
+        320
+      ],
+      "parameters": {
+        "credentialId": "",
+        "operation": "rename",
+        "path": "{{ $node[\"Download file\"].json.path }}",
+        "newPath": "/outbound/done/{{ $node[\"Each file\"].json.name }}"
+      },
+      "requiresCredential": "sftp"
+    },
+    {
+      "id": "sum",
+      "name": "Summary",
+      "type": "teams",
+      "position": [
+        800,
+        100
+      ],
+      "parameters": {
+        "credentialId": "",
+        "title": "Claims import finished",
+        "text": "Processed the night's claim files."
+      },
+      "requiresCredential": "teamsWebhook"
+    }
+  ],
+  "connections": [
+    {
+      "source": "cron",
+      "target": "ls",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "ls",
+      "target": "loop",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "loop",
+      "target": "get",
+      "sourceOutput": 1,
+      "targetInput": 0
+    },
+    {
+      "source": "get",
+      "target": "csv",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "csv",
+      "target": "ins",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "ins",
+      "target": "one",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "one",
+      "target": "mv",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "mv",
+      "target": "loop",
+      "sourceOutput": 0,
+      "targetInput": 0
+    },
+    {
+      "source": "loop",
+      "target": "sum",
+      "sourceOutput": 0,
+      "targetInput": 0
+    }
+  ]
+}

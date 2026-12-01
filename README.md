@@ -16,7 +16,7 @@ cron scheduler and a drag-and-drop browser editor.
 |---|---|
 | Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
 | Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow, Error Trigger, Email (IMAP), HL7 Listener (MLLP) |
-| Actions | HTTP Request, FHIR, HL7 v2, SQL Database, SFTP, Microsoft Entra ID, Active Directory, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
+| Actions | HTTP Request, AI, FHIR, HL7 v2, SQL Database, SFTP, Microsoft Entra ID, Active Directory, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
 | ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
 | Storage | Embedded SQLite (WAL) — nothing else to install |
@@ -126,6 +126,7 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | FHIR | FHIR R4 read / search (follows `next` pages, one item per resource) / create / update / delete (`fhir` credential). Auth: none, bearer, basic, OAuth2 client credentials, or **SMART Backend Services** (JWT client assertion signed RS384 with your private key — what Epic and Oracle Health use for system integrations). Tokens are cached until they expire; OperationOutcome errors are shown readably; links outside the base URL are never followed. |
 | HL7 v2 | **parse** (→ `messageType`, `triggerEvent`, `controlId`, `patient {id, name, dob, sex}`, `values {"PID.5.1": …}`, `segments`), **build** from JSON segments (escaping handled), **ack** (AA/AE/AR), **send** over MLLP and wait for the ACK. |
 | HL7 Listener (MLLP) | Trigger: listens on a TCP port while active (default `127.0.0.1:2575`), runs the workflow once per message and replies AA, or AE/AR on failure (no data in the ACK). Optional sender IP allow-list. MLLP has no encryption — keep it on a trusted network/VPN or behind stunnel. |
+| AI | Summarise, classify (into your categories), extract fields (JSON) or run your own prompt over item text, using the Copilot's model — a local Ollama model by default. Result goes to `$json.ai` (configurable). PHI-tagged workflows only use a cloud model when an admin confirmed a BAA. |
 | Microsoft Entra ID | Microsoft Graph (app-only, `entraApp` credential): get/find users, disable/enable, revoke sessions, list a user's groups, add/remove group members, list group members. Needs Graph application permissions (e.g. `User.ReadWrite.All`, `GroupMember.ReadWrite.All`) with admin consent. |
 | Active Directory (LDAP) | On-prem AD over LDAPS (or StartTLS — passwords are never sent in clear): find user, search with a filter (values from expressions are LDAP-escaped automatically), disable/enable accounts (`userAccountControl`), add/remove group members. |
 | Switch | Routes each item by rules: every rule (name → value) becomes an output; first match wins unless *Send to every matching rule*; unmatched items go to *fallback*. |
@@ -251,6 +252,19 @@ until you press **Save**, and the Copilot can't activate or delete workflows.
 Quick commands run instantly without a model: `run`, `save`, `undo`, `fit`, `activate`, `deactivate`, `clear`.
 Tick **Allow test runs** to let the Copilot execute the draft to check its own work (real HTTP calls happen),
 and **Speak replies** to hear answers (browser voice).
+
+**Templates**: *Workflows → 🧩 From template* (or ask the Copilot: "start from the offboarding template") offers
+reviewed starting points — new-hire onboarding, offboarding (Entra + AD), HL7 lab-result routing to FHIR with
+critical-value paging, ADT bed board, AI help-desk email triage, nightly SFTP→SQL claims import, uptime monitor,
+and workflow-failure alerts. Add your credentials and replace the placeholders after creating one.
+
+**Voice with local Whisper**: set *Speech-to-text server* to a [whisper.cpp](https://github.com/ggerganov/whisper.cpp)
+server (`http://127.0.0.1:8080/inference`) or an OpenAI-compatible one such as faster-whisper-server
+(`…/v1/audio/transcriptions`). The Copilot then gets **🎤** (speak one request; recording stops when you pause)
+and **👂 Hands-free** (always listening for "Copilot, …"; right after a reply you can keep talking without the
+wake word; "thanks" ends the follow-up, "Copilot, stop" cancels, "stop listening" turns it off — as in RustCut).
+Audio is recorded as 16 kHz WAV in the browser, sent only to your server, never stored; the audit log records that
+a transcription happened and its length, not the words.
 
 **Setup (Settings → ✨ AI Copilot, admins):**
 
@@ -379,6 +393,7 @@ src/
   scheduler.rs  cron triggers, retention/housekeeping
   metrics.rs    Prometheus counters for /metrics
   messaging.rs  SMTP, IMAP, Teams and Slack
+  ai.rs         AI node, Whisper speech-to-text, workflow templates
   jobs.rs       durable job queue, workers, resumable waits
   healthcare.rs FHIR client (SMART backend auth), HL7 v2, MLLP
   directory.rs  Microsoft Graph (Entra ID) and Active Directory (LDAP)
@@ -389,6 +404,7 @@ src/
   db.rs         SQLite schema & queries
   crypto.rs     AES-GCM vault, Argon2 passwords, tokens
 web/            index.html, app.js, style.css (embedded into the binary)
+templates/      reviewed workflow templates (embedded)
 examples/       importable workflow JSON
 ```
 
