@@ -77,6 +77,18 @@ CREATE TABLE IF NOT EXISTS audit_log (
     ip TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE TABLE IF NOT EXISTS workflow_shares (
+    workflow_id TEXT NOT NULL,
+    user_id TEXT NOT NULL, -- a user id, or '*' for everyone
+    role TEXT NOT NULL CHECK (role IN ('owner','editor','viewer')),
+    PRIMARY KEY (workflow_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS credential_shares (
+    credential_id TEXT NOT NULL,
+    user_id TEXT NOT NULL, -- a user id, or '*' for everyone
+    role TEXT NOT NULL CHECK (role IN ('owner','user')),
+    PRIMARY KEY (credential_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS workflow_versions (
     workflow_id TEXT NOT NULL,
     version INTEGER NOT NULL,
@@ -124,6 +136,18 @@ CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 "#;
 
+/// Each audit row's hash covers the previous row's hash, so removing or editing a
+/// row breaks every hash after it.
+pub fn audit_hash(prev: &str, ts: &str, actor: &str, action: &str, target: &str, detail: &str, ip: Option<&str>) -> String {
+    let mut h = sha2::Sha256::new();
+    use sha2::Digest;
+    for part in [prev, ts, actor, action, target, detail, ip.unwrap_or("")] {
+        h.update(part.as_bytes());
+        h.update([0x1f]);
+    }
+    hex::encode(h.finalize())
+}
+
 /// Additive schema changes for databases created by older versions.
 fn migrate(conn: &Connection) -> Result<()> {
     let has = |table: &str, col: &str| -> Result<bool> {
@@ -134,6 +158,23 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("workflows", "settings")? {
         conn.execute_batch("ALTER TABLE workflows ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'")?;
     }
+    if !has("audit_log", "hash")? {
+        // Backfill the hash chain for existing rows (the append-only trigger has to step aside once).
+        conn.execute_batch("ALTER TABLE audit_log ADD COLUMN hash TEXT; DROP TRIGGER IF EXISTS audit_no_update;")?;
+        let rows: Vec<(i64, String, String, String, String, String, Option<String>)> = {
+            let mut st = conn.prepare("SELECT id,ts,actor,action,target,detail,ip FROM audit_log ORDER BY id")?;
+            let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            r
+        };
+        let mut prev = String::new();
+        for (id, ts, actor, action, target, detail, ip) in rows {
+            let h = audit_hash(&prev, &ts, &actor, &action, &target, &detail, ip.as_deref());
+            conn.execute("UPDATE audit_log SET hash=?2 WHERE id=?1", params![id, h])?;
+            prev = h;
+        }
+        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;")?;
+    }
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;")?;
     for (col, decl) in [
         ("auth_source", "TEXT NOT NULL DEFAULT 'local'"),
         ("mfa_enabled", "INTEGER NOT NULL DEFAULT 0"),
@@ -602,6 +643,11 @@ impl Db {
         })
     }
 
+    pub fn delete_shares_for(&self, table: &str, col: &str, id: &str) -> Result<()> {
+        self.c().execute(&format!("DELETE FROM {table} WHERE {col}=?1"), [id])?;
+        Ok(())
+    }
+
     pub fn delete_versions_for(&self, wf_id: &str) -> Result<()> {
         self.c().execute("DELETE FROM workflow_versions WHERE workflow_id=?1", [wf_id])?;
         Ok(())
@@ -723,11 +769,90 @@ impl Db {
 
     // ------------------------------------------------------------ audit
 
-    pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str, ip: Option<&str>) -> Result<()> {
-        self.c().execute(
-            "INSERT INTO audit_log (ts,actor,action,target,detail,ip) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![now(), actor, action, target, detail, ip],
+    /// Appends an audit row (hash-chained). Returns (id, ts, hash).
+    pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str, ip: Option<&str>) -> Result<(i64, String, String)> {
+        let c = self.c();
+        let prev: String = c.query_row("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1", [], |r| r.get::<_, Option<String>>(0)).optional()?.flatten().unwrap_or_default();
+        let ts = now();
+        let hash = audit_hash(&prev, &ts, actor, action, target, detail, ip);
+        c.execute(
+            "INSERT INTO audit_log (ts,actor,action,target,detail,ip,hash) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![ts, actor, action, target, detail, ip, hash],
         )?;
+        Ok((c.last_insert_rowid(), ts, hash))
+    }
+
+    /// Recomputes the hash chain. Returns (rows checked, first broken id).
+    pub fn verify_audit(&self) -> Result<(i64, Option<i64>)> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT id,ts,actor,action,target,detail,ip,hash FROM audit_log ORDER BY id")?;
+        let mut rows = st.query([])?;
+        let (mut prev, mut n) = (String::new(), 0i64);
+        while let Some(r) = rows.next()? {
+            n += 1;
+            let id: i64 = r.get(0)?;
+            let ip: Option<String> = r.get(6)?;
+            let expect = audit_hash(&prev, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?, &r.get::<_, String>(5)?, ip.as_deref());
+            let stored: Option<String> = r.get(7)?;
+            if stored.as_deref() != Some(expect.as_str()) {
+                return Ok((n, Some(id)));
+            }
+            prev = expect;
+        }
+        Ok((n, None))
+    }
+
+    /// Rows in id order between two timestamps (for export).
+    pub fn audit_range(&self, from: &str, to: &str) -> Result<Vec<Value>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT id,ts,actor,action,target,detail,ip,hash FROM audit_log WHERE ts >= ?1 AND ts <= ?2 ORDER BY id")?;
+        let rows = st
+            .query_map(params![from, to], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0)?, "ts": r.get::<_, String>(1)?, "actor": r.get::<_, String>(2)?,
+                          "action": r.get::<_, String>(3)?, "target": r.get::<_, String>(4)?, "detail": r.get::<_, String>(5)?,
+                          "ip": r.get::<_, Option<String>>(6)?, "hash": r.get::<_, Option<String>>(7)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ------------------------------------------------------------ sharing
+
+    /// Role of a user on a workflow: `None` = no access. Workflows nobody has
+    /// been granted on (created before sharing existed) stay open to everyone.
+    pub fn workflow_role(&self, wf_id: &str, user_id: &str) -> Result<Option<String>> {
+        self.share_role("workflow_shares", "workflow_id", wf_id, user_id, "editor")
+    }
+
+    pub fn credential_role(&self, cred_id: &str, user_id: &str) -> Result<Option<String>> {
+        self.share_role("credential_shares", "credential_id", cred_id, user_id, "user")
+    }
+
+    fn share_role(&self, table: &str, col: &str, id: &str, user_id: &str, legacy: &str) -> Result<Option<String>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!("SELECT user_id, role FROM {table} WHERE {col}=?1"))?;
+        let shares = st.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if shares.is_empty() {
+            return Ok(Some(legacy.to_string()));
+        }
+        Ok(shares.iter().find(|(u, _)| u == user_id).or_else(|| shares.iter().find(|(u, _)| u == "*")).map(|(_, r)| r.clone()))
+    }
+
+    pub fn list_shares(&self, table: &str, col: &str, id: &str) -> Result<Vec<(String, String)>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!("SELECT user_id, role FROM {table} WHERE {col}=?1 ORDER BY role, user_id"))?;
+        let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_shares(&self, table: &str, col: &str, id: &str, shares: &[(String, String)]) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(&format!("DELETE FROM {table} WHERE {col}=?1"), [id])?;
+        for (u, r) in shares {
+            tx.execute(&format!("INSERT INTO {table} ({col}, user_id, role) VALUES (?1,?2,?3)"), params![id, u, r])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -750,6 +875,33 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_chain_detects_tampering() {
+        let db = Db::open_in_memory().unwrap();
+        for i in 0..5 {
+            db.audit("a", "x", &i.to_string(), "d", None).unwrap();
+        }
+        assert_eq!(db.verify_audit().unwrap(), (5, None));
+        assert!(db.c().execute("UPDATE audit_log SET detail='edited' WHERE id=3", []).is_err(), "append-only");
+        assert!(db.c().execute("DELETE FROM audit_log WHERE id=3", []).is_err(), "append-only");
+        // someone with raw file access bypasses the triggers
+        db.c().execute_batch("DROP TRIGGER audit_no_update; UPDATE audit_log SET detail='edited' WHERE id=3;").unwrap();
+        assert_eq!(db.verify_audit().unwrap().1, Some(3));
+    }
+
+    #[test]
+    fn sharing_roles() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.workflow_role("w", "u1").unwrap().as_deref(), Some("editor"), "unshared legacy workflows stay open");
+        db.set_shares("workflow_shares", "workflow_id", "w", &[("u1".into(), "owner".into())]).unwrap();
+        assert_eq!(db.workflow_role("w", "u1").unwrap().as_deref(), Some("owner"));
+        assert_eq!(db.workflow_role("w", "u2").unwrap(), None);
+        db.set_shares("workflow_shares", "workflow_id", "w", &[("u1".into(), "owner".into()), ("*".into(), "viewer".into())]).unwrap();
+        assert_eq!(db.workflow_role("w", "u2").unwrap().as_deref(), Some("viewer"));
+        db.set_shares("credential_shares", "credential_id", "c", &[("u1".into(), "owner".into())]).unwrap();
+        assert_eq!(db.credential_role("c", "u2").unwrap(), None);
+    }
 
     #[test]
     fn versions_dedupe_and_stats() {

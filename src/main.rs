@@ -10,6 +10,7 @@ mod expr;
 mod metrics;
 mod models;
 mod nodes;
+mod outbound;
 mod scheduler;
 
 use std::collections::HashMap;
@@ -69,6 +70,9 @@ pub struct AppState {
     pub db: db::Db,
     pub vault: crypto::Vault,
     pub http: reqwest::Client,
+    /// For node traffic: redirects are followed by `outbound::send`, which checks each hop.
+    pub http_no_redirect: reqwest::Client,
+    pub syslog: Option<outbound::Syslog>,
     pub exec_limit: tokio::sync::Semaphore,
     pub schedules: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     pub login_failures: Mutex<HashMap<String, (u32, Instant)>>,
@@ -83,8 +87,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str, ip: Option<&str>) {
-        if let Err(e) = self.db.audit(actor, action, target, detail, ip) {
-            tracing::error!("audit write failed: {e}");
+        match self.db.audit(actor, action, target, detail, ip) {
+            Ok((_, ts, hash)) => {
+                if let Some(s) = &self.syslog {
+                    s.send(&ts, actor, action, target, detail, ip, &hash);
+                }
+            }
+            Err(e) => tracing::error!("audit write failed: {e}"),
         }
     }
 
@@ -103,7 +112,13 @@ impl AppState {
             .user_agent(concat!("n8r/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()?;
+        let http_no_redirect = reqwest::Client::builder()
+            .user_agent(concat!("n8r/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(AppState {
+            http_no_redirect,
+            syslog: outbound::Syslog::from_env(),
             exec_limit: tokio::sync::Semaphore::new(config.max_concurrent.max(1)),
             config,
             db,

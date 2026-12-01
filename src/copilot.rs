@@ -45,6 +45,8 @@ pub struct Settings {
     pub share_data: bool,
     /// Show the 🎤 button (browser speech recognition may send audio to the browser vendor).
     pub voice_input: bool,
+    /// The cloud provider is covered by a BAA, so the Copilot may be used on PHI-tagged workflows.
+    pub cloud_baa: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +59,7 @@ impl Default for Settings {
             api_model: DEFAULT_API_MODEL.into(),
             share_data: false,
             voice_input: false,
+            cloud_baa: false,
         }
     }
 }
@@ -202,6 +205,8 @@ pub struct ChatRequest {
 pub struct Actor {
     pub email: String,
     pub ip: Option<String>,
+    pub user_id: String,
+    pub admin: bool,
 }
 
 // ------------------------------------------------------------------ session (tools)
@@ -213,6 +218,8 @@ pub struct Session {
     pub allow_run: bool,
     pub share: bool,
     pub actor: String,
+    /// The requesting user (None = no restriction, e.g. in tests).
+    pub user: Option<(String, bool)>,
 }
 
 fn obj(props: Value, req: &[&str]) -> Value {
@@ -490,12 +497,26 @@ impl Session {
         Ok(out)
     }
 
+    fn can_see_workflow(&self, id: &str) -> bool {
+        match &self.user {
+            None | Some((_, true)) => true,
+            Some((uid, false)) => self.state.db.workflow_role(id, uid).ok().flatten().is_some(),
+        }
+    }
+
+    fn can_use_credential(&self, id: &str) -> bool {
+        match &self.user {
+            None | Some((_, true)) => true,
+            Some((uid, false)) => self.state.db.credential_role(id, uid).ok().flatten().is_some(),
+        }
+    }
+
     /// Accepts a workflow id or name.
     fn resolve_workflow(&self, s: &str) -> Result<String> {
         if s.trim().is_empty() {
             return Ok(String::new());
         }
-        let wfs = self.state.db.list_workflows()?;
+        let wfs: Vec<Workflow> = self.state.db.list_workflows()?.into_iter().filter(|w| self.can_see_workflow(&w.id)).collect();
         let w = wfs
             .iter()
             .find(|w| w.id == s.trim())
@@ -512,7 +533,7 @@ impl Session {
         if s.trim().is_empty() {
             return Ok(String::new());
         }
-        let creds = self.state.db.list_credentials()?;
+        let creds: Vec<Value> = self.state.db.list_credentials()?.into_iter().filter(|c| self.can_use_credential(c["id"].as_str().unwrap_or(""))).collect();
         let found = creds
             .iter()
             .find(|c| c["id"] == s)
@@ -690,14 +711,21 @@ impl Session {
                     .db
                     .list_workflows()?
                     .into_iter()
-                    .filter(|w| w.id != self.wf.id)
+                    .filter(|w| w.id != self.wf.id && self.can_see_workflow(&w.id))
                     .map(|w| json!({ "id": w.id, "name": w.name, "active": w.active,
                                      "callable": w.nodes.iter().any(|n| n.node_type == "workflowTrigger") }))
                     .collect();
                 Ok((if list.is_empty() { "no other workflows".into() } else { json!(list).to_string() }, false))
             }
             "list_credentials" => {
-                let list: Vec<Value> = self.state.db.list_credentials()?.into_iter().map(|c| json!({ "id": c["id"], "name": c["name"], "type": c["type"] })).collect();
+                let list: Vec<Value> = self
+                    .state
+                    .db
+                    .list_credentials()?
+                    .into_iter()
+                    .filter(|c| self.can_use_credential(c["id"].as_str().unwrap_or("")))
+                    .map(|c| json!({ "id": c["id"], "name": c["name"], "type": c["type"] }))
+                    .collect();
                 Ok((if list.is_empty() { "no credentials stored".into() } else { json!(list).to_string() }, false))
             }
             "get_executions" => {
@@ -1077,7 +1105,21 @@ pub async fn run(state: Arc<AppState>, actor: Actor, req: ChatRequest, tx: Sende
         updated_at: saved.updated_at,
     };
     let actor_label = format!("copilot via {}", actor.email);
-    let mut session = Session { state: state.clone(), wf, changed: false, allow_run: req.allow_run, share: settings.share_data, actor: actor_label };
+    if wf.settings.contains_phi && !backend.local() && !settings.cloud_baa {
+        emit(&tx, json!({ "type": "error", "message": "This workflow is tagged as containing PHI, and the cloud Copilot isn't approved for PHI. An admin can switch to a local model, or confirm a BAA in Settings → AI Copilot." })).await;
+        return;
+    }
+    // Item values never go to a cloud model for PHI-tagged workflows.
+    let share = settings.share_data && !(wf.settings.contains_phi && !backend.local());
+    let mut session = Session {
+        state: state.clone(),
+        wf,
+        changed: false,
+        allow_run: req.allow_run,
+        share,
+        actor: actor_label,
+        user: Some((actor.user_id.clone(), actor.admin)),
+    };
     let tools = tools(req.allow_run);
     let mut history = req.history;
     history.retain(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool")));
@@ -1190,7 +1232,7 @@ mod tests {
     fn session() -> Session {
         let state = Arc::new(crate::test_state());
         let wf = Workflow { settings: Default::default(), id: "w1".into(), name: "T".into(), active: false, nodes: vec![], connections: vec![], created_at: String::new(), updated_at: String::new() };
-        Session { state, wf, changed: false, allow_run: true, share: false, actor: "test".into() }
+        Session { state, wf, changed: false, allow_run: true, share: false, actor: "test".into(), user: None }
     }
 
     #[tokio::test]
