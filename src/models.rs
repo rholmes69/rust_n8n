@@ -41,6 +41,9 @@ pub struct WorkflowSettings {
     /// Tagged as handling PHI: outbound calls only to PHI-approved hosts, and the
     /// Copilot never sends item values to a cloud model.
     pub contains_phi: bool,
+    /// An admin confirmed this workflow never handles PHI, so cloud AI may be used on it
+    /// even when "treat every workflow as PHI" is on. Ignored when `contains_phi` is set.
+    pub verified_no_phi: bool,
 }
 
 /// A single node placed on the workflow canvas.

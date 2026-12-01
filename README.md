@@ -130,7 +130,7 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | FHIR | FHIR R4 read / search (follows `next` pages, one item per resource) / create / update / delete (`fhir` credential). Auth: none, bearer, basic, OAuth2 client credentials, or **SMART Backend Services** (JWT client assertion signed RS384 with your private key — what Epic and Oracle Health use for system integrations). Tokens are cached until they expire; OperationOutcome errors are shown readably; links outside the base URL are never followed. |
 | HL7 v2 | **parse** (→ `messageType`, `triggerEvent`, `controlId`, `patient {id, name, dob, sex}`, `values {"PID.5.1": …}`, `segments`), **build** from JSON segments (escaping handled), **ack** (AA/AE/AR), **send** over MLLP and wait for the ACK. |
 | HL7 Listener (MLLP) | Trigger: listens on a TCP port while active (default `127.0.0.1:2575`), runs the workflow once per message and replies AA, or AE/AR on failure (no data in the ACK). Optional sender IP allow-list. MLLP has no encryption — keep it on a trusted network/VPN or behind stunnel. |
-| AI | Summarise, classify (into your categories), extract fields (JSON) or run your own prompt over item text, using the Copilot's model — a local Ollama model by default. Result goes to `$json.ai` (configurable). PHI-tagged workflows only use a cloud model when an admin confirmed a BAA. |
+| AI | Summarise, classify (into your categories), extract fields (JSON) or run your own prompt over item text, using the Copilot's model — a local Ollama model by default. Result goes to `$json.ai` (configurable). With a cloud model, the **PHI protection** rules below decide whether a workflow uses it, the local model, or neither. |
 | Microsoft Entra ID | Microsoft Graph (app-only, `entraApp` credential): get/find users, disable/enable, revoke sessions, list a user's groups, add/remove group members, list group members. Needs Graph application permissions (e.g. `User.ReadWrite.All`, `GroupMember.ReadWrite.All`) with admin consent. |
 | Active Directory (LDAP) | On-prem AD over LDAPS (or StartTLS — passwords are never sent in clear): find user, search with a filter (values from expressions are LDAP-escaped automatically), disable/enable accounts (`userAccountControl`), add/remove group members. |
 | Switch | Routes each item by rules: every rule (name → value) becomes an output; first match wins unless *Send to every matching rule*; unmatched items go to *fallback*. |
@@ -206,8 +206,8 @@ validates the ID token's signature (JWKS), issuer, audience, expiry and nonce.
 * **Credential sharing**: credentials belong to their creator; owners can share them as **user** (may reference
   them in workflows, never see the secret). A workflow can only start using a credential its editor may use.
 * **🛡 Contains PHI tag** (workflow panel): HTTP, email, Teams and Slack calls from a PHI-tagged workflow only go to hosts marked
-  *approved for PHI* (e.g. covered by a BAA); the cloud Copilot refuses PHI workflows unless an admin confirms a
-  BAA, and never sees their item values. Tag changes are audited.
+  *approved for PHI* (e.g. covered by a BAA); cloud AI follows the **PHI protection** rules (see AI Copilot).
+  Tag changes are audited.
 * **Outbound network** (Settings, admins): *Allow any host* or *Only hosts on this list* (`api.example.org`,
   `*.example.org`), each optionally approved for PHI. Every redirect hop is re-checked; cloud metadata endpoints
   (169.254.169.254 & co.) are always blocked. `N8R_OUTBOUND_ALLOWLIST=a.org,*.b.org` adds hosts from the environment.
@@ -274,6 +274,22 @@ until you press **Save**, and the Copilot can't activate or delete workflows.
 Quick commands run instantly without a model: `run`, `save`, `undo`, `fit`, `activate`, `deactivate`, `clear`.
 Tick **Allow test runs** to let the Copilot execute the draft to check its own work (real HTTP calls happen),
 and **Speak replies** to hear answers (browser voice).
+
+**🛡 PHI protection with cloud models (OpenRouter etc.)** — Settings → AI Copilot:
+
+* **Treat every workflow as containing PHI** (on by default): cloud AI — Copilot and AI node — is only used on
+  workflows an admin has ticked **✅ Verified: no PHI** in the workflow panel. Only admins can set or clear that
+  flag (audited); it's taken from the saved workflow, never from an editor's unsaved draft, and a **Contains PHI**
+  tag always overrides it.
+* **AI on PHI workflows**: *use the local model (Ollama) instead* (default — the Copilot says when it switched),
+  *block*, or *use the cloud model*. The cloud option needs the **BAA confirmation** tick **and** the API host
+  on the PHI-approved list under Outbound network.
+* **Zero data retention**: every request to OpenRouter asks only for providers that neither store prompts nor
+  train on them (`provider: {data_collection: "deny", zdr: true}`); if a model has no such provider the request
+  fails with an explanation instead of falling back.
+* **Structure, not data**: cloud models never get item values, response bodies, Manual Trigger test data, or earlier
+  tool results from the chat history — only node types, parameters and field names. *Let a local model see item
+  values* applies to the local model only. Users should not type patient details into the chat.
 
 **Templates**: *Workflows → 🧩 From template* (or ask the Copilot: "start from the offboarding template") offers
 reviewed starting points — new-hire onboarding, offboarding (Entra + AD), HL7 lab-result routing to FHIR with

@@ -692,9 +692,14 @@ function renderNodeSide() {
       h('div', { class: 'desc' }, 'Click a node to edit it. Drag nodes in from the left panel.'),
       h('div', { class: 'card' },
         h('label', { class: 'switch', style: { margin: 0 } },
-          h('input', { type: 'checkbox', checked: !!(E.wf.settings || {}).containsPhi, onchange: (e) => { E.wf.settings = { ...(E.wf.settings || {}), containsPhi: e.target.checked }; setDirty(); } }),
+          h('input', { type: 'checkbox', checked: !!(E.wf.settings || {}).containsPhi, onchange: (e) => { E.wf.settings = { ...(E.wf.settings || {}), containsPhi: e.target.checked }; setDirty(); renderSide(); } }),
           h('b', {}, '🛡 Contains PHI')),
-        h('div', { class: 'help' }, 'Tagged workflows may only call hosts approved for PHI (Settings → Outbound network), and the cloud Copilot never sees their item values.')),
+        h('div', { class: 'help' }, 'Tagged workflows may only call hosts approved for PHI (Settings → Outbound network), and the cloud Copilot never sees their item values.'),
+        !(E.wf.settings || {}).containsPhi ? h('label', { class: 'switch', style: { marginTop: '8px' }, title: S.me && S.me.role === 'admin' ? '' : 'Only an admin can change this' },
+          h('input', { type: 'checkbox', disabled: !(S.me && S.me.role === 'admin'), checked: !!(E.wf.settings || {}).verifiedNoPhi,
+            onchange: (e) => { E.wf.settings = { ...(E.wf.settings || {}), verifiedNoPhi: e.target.checked }; setDirty(); } }),
+          '✅ Verified: no PHI (admin)') : null,
+        !(E.wf.settings || {}).containsPhi ? h('div', { class: 'help' }, 'When "treat every workflow as PHI" is on, cloud AI (Copilot and AI node) only works on workflows an admin has verified here. Otherwise PHI rules apply: local model, or blocked.') : null),
       sharingCard('workflow', E.wf.id),
       h('div', { class: 'card' },
         h('b', {}, 'Error workflow'),
@@ -1272,8 +1277,8 @@ function renderCopilot() {
       h('button', { class: 'small', title: 'Undo the Copilot\'s last change (Ctrl+Z)', disabled: !cp.undo.length, onclick: cpUndo }, '↩ Undo'),
       h('button', { class: 'small', title: 'Clear the conversation', onclick: cpClear }, '🗑')),
     !info.enabled ? h('div', { class: 'card help' }, 'The Copilot is off. An admin can turn it on in Settings → AI Copilot.') : null,
-    info.settings && info.settings.backend === 'openai' && !info.settings.shareData
-      ? h('div', { class: 'help' }, 'Cloud model: it sees workflow definitions, never item values or secrets.') : null,
+    info.settings && info.settings.backend === 'openai'
+      ? h('div', { class: 'help' }, 'Cloud model: it sees workflow structure only — never item values, test data or secrets. Don\'t type patient details into the chat.') : null,
     log, E.cpStatus,
     h('div', { class: 'cp-compose' }, input, mic),
     h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '12px', marginTop: '6px' } },
@@ -1421,7 +1426,7 @@ async function copilotSettingsCard(isAdmin) {
   const cloud = h('div', {}, h('label', {}, 'API base URL (OpenAI-compatible)'), inp('apiUrl', 'https://openrouter.ai/api/v1'),
     h('label', {}, 'Model'), inp('apiModel', 'google/gemini-3.8-flash'),
     h('label', {}, 'API key (stored encrypted)'), keyIn,
-    h('div', { class: 'help', style: { color: 'var(--err)' } }, 'Cloud models receive workflow definitions. Only use a provider covered by a BAA if workflows or prompts may contain PHI.'));
+    h('div', { class: 'help', style: { color: 'var(--err)' } }, 'Cloud models receive workflow structure and what users type into the Copilot. Which workflows may use them is set under PHI protection below.'));
   const show = () => { local.classList.toggle('hidden', st.backend !== 'ollama'); cloud.classList.toggle('hidden', st.backend !== 'openai'); };
   const backend = h('select', { onchange: (e) => { st.backend = e.target.value; show(); } },
     [['off', 'Off'], ['ollama', 'Local model (Ollama) — recommended for PHI'], ['openai', 'Cloud / OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio…)']]
@@ -1432,11 +1437,22 @@ async function copilotSettingsCard(isAdmin) {
     h('h3', { style: { marginTop: 0 } }, '✨ AI Copilot'),
     h('div', { class: 'help' }, `Currently: ${info.label}`),
     h('label', {}, 'Model'), backend, local, cloud,
-    ...cb('shareData', 'Let the model see item values from runs', 'Off: it sees only item counts and field names (recommended when workflows carry PHI).'),
+    ...cb('shareData', 'Let a local model see item values from runs', 'Only ever applies to the local (Ollama) model. Cloud models never receive item values, test data or response bodies — only the workflow\'s structure and field names.'),
     h('label', {}, 'Speech-to-text server (local Whisper) — optional'), inp('whisperUrl', 'http://127.0.0.1:8080/inference  or  http://127.0.0.1:8000/v1/audio/transcriptions'),
     h('label', {}, 'Whisper model (OpenAI-compatible servers)'), inp('whisperModel', 'whisper-1'),
     h('div', { class: 'help' }, 'Enables 🎤 and 👂 hands-free in the Copilot with audio transcribed on your own server (whisper.cpp or faster-whisper). Audio isn\'t stored.'),
-    ...cb('cloudBaa', 'The cloud provider is covered by a BAA', 'Allows the cloud Copilot on workflows tagged as containing PHI (item values are still never sent).'),
+    h('h4', { style: { marginBottom: '4px' } }, '🛡 PHI protection (cloud models)'),
+    ...cb('phiByDefault', 'Treat every workflow as containing PHI', 'Recommended. Cloud AI is only used on workflows an admin has marked "Verified: no PHI" (workflow panel). Turn off to rely on the "Contains PHI" tag alone.'),
+    h('label', {}, 'AI on PHI workflows'),
+    (() => {
+      const sel = h('select', { onchange: (e) => {
+        if (e.target.value === 'cloud' && !st.cloudBaa) { toast('Tick the BAA confirmation below first', true); e.target.value = st.phiRoute; return; }
+        st.phiRoute = e.target.value;
+      } }, [['local', 'Use the local model (Ollama) instead — recommended'], ['block', 'Block AI on PHI workflows'], ['cloud', 'Use the cloud model (requires a BAA)']]
+        .map(([v, l]) => h('option', { value: v, selected: (st.phiRoute || 'local') === v ? 'selected' : null }, l)));
+      return sel;
+    })(),
+    ...cb('cloudBaa', 'Our organisation has a signed BAA with this provider and every model provider it routes to', 'Required before PHI workflows may use the cloud model. With OpenRouter, n8r always requires zero-data-retention providers (data_collection=deny, zdr). Also add the API host to the PHI-approved hosts under Outbound network.'),
     ...cb('voiceInput', 'Show the 🎤 button', 'Uses the browser\'s speech recognition; Chrome and Edge send the audio to Google/Microsoft.'),
     h('div', { class: 'row', style: { marginTop: '12px' } },
       h('button', { class: 'primary', onclick: async () => {

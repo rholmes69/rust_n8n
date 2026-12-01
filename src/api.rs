@@ -1000,6 +1000,9 @@ fn validate_settings(st: &AppState, wf: &Workflow) -> R<()> {
 }
 
 async fn create_workflow(State(st): State<S>, auth: AuthUser, Json(mut wf): Json<Workflow>) -> R<Json<Workflow>> {
+    if auth.user.role != "admin" {
+        wf.settings.verified_no_phi = false; // only admins can vouch for that
+    }
     wf.id = String::new();
     wf.active = false;
     wf.created_at = String::new();
@@ -1024,6 +1027,12 @@ async fn update_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<Str
     validate_settings(&st, &wf)?;
     if existing.settings.contains_phi != wf.settings.contains_phi {
         st.audit(&auth.user.email, "workflow.phi_tag", &wf.id, if wf.settings.contains_phi { "tagged as containing PHI" } else { "PHI tag removed" }, auth.ip.as_deref());
+    }
+    if existing.settings.verified_no_phi != wf.settings.verified_no_phi {
+        if auth.user.role != "admin" {
+            return Err(ApiError(StatusCode::FORBIDDEN, "only an admin can mark a workflow as verified free of PHI".into()));
+        }
+        st.audit(&auth.user.email, "workflow.no_phi_verified", &wf.id, if wf.settings.verified_no_phi { "marked as verified free of PHI (cloud AI allowed)" } else { "no-PHI verification removed" }, auth.ip.as_deref());
     }
     if wf.active {
         validate_activation(&st, &wf)?;
@@ -1080,6 +1089,8 @@ async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
     let req = body.map(|b| b.0).unwrap_or_default();
     let mut wf = req.workflow.unwrap_or(saved.clone());
     check_new_credentials(&st, &auth, &wf, Some(&saved))?;
+    // the no-PHI verification comes from the saved workflow, never from the editor's draft
+    wf.settings.verified_no_phi = saved.settings.verified_no_phi;
     wf.id = saved.id;
     wf.validate().map_err(bad)?;
     let pins = engine::load_pins(&st, &wf.id);
@@ -1115,7 +1126,11 @@ async fn restore_version(State(st): State<S>, auth: AuthUser, Path((id, version)
     wf.name = v["name"].as_str().unwrap_or(&wf.name).to_string();
     wf.nodes = serde_json::from_value(v["nodes"].clone()).map_err(anyhow::Error::from)?;
     wf.connections = serde_json::from_value(v["connections"].clone()).map_err(anyhow::Error::from)?;
+    let verified = wf.settings.verified_no_phi;
     wf.settings = serde_json::from_value(v["settings"].clone()).unwrap_or_default();
+    if auth.user.role != "admin" {
+        wf.settings.verified_no_phi = verified;
+    }
     wf.validate().map_err(bad)?;
     if wf.active {
         validate_activation(&st, &wf)?;
@@ -1442,6 +1457,9 @@ async fn update_copilot_settings(State(st): State<S>, auth: AuthUser, Json(r): J
     } else if let Some(k) = r.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
         copilot::set_api_key(&st, Some(k))?;
         detail.push_str(" api_key=updated");
+    }
+    if before.phi_route != r.settings.phi_route || before.cloud_baa != r.settings.cloud_baa || before.phi_by_default != r.settings.phi_by_default {
+        detail.push_str(&format!(" phi_route={} cloud_baa={} phi_by_default={}", r.settings.phi_route, r.settings.cloud_baa, r.settings.phi_by_default));
     }
     if before.share_data != r.settings.share_data {
         detail.push_str(if r.settings.share_data { " (data sharing ENABLED)" } else { " (data sharing disabled)" });
