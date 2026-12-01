@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 
 use crate::models::Workflow;
 
+type WfRow = (String, String, bool, String, String, String, String, String);
+const WF_COLS: &str = "id,name,active,nodes,connections,created_at,updated_at,settings";
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -74,6 +77,19 @@ CREATE TABLE IF NOT EXISTS audit_log (
     ip TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE TABLE IF NOT EXISTS pins (
+    workflow_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workflow_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS variables (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -83,6 +99,19 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 "#;
+
+/// Additive schema changes for databases created by older versions.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has = |table: &str, col: &str| -> Result<bool> {
+        let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = st.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(cols.iter().any(|c| c == col))
+    };
+    if !has("workflows", "settings")? {
+        conn.execute_batch("ALTER TABLE workflows ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'")?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,6 +138,7 @@ impl Db {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Db { conn: Mutex::new(conn) })
     }
 
@@ -220,17 +250,18 @@ impl Db {
 
     // ------------------------------------------------------------ workflows
 
-    fn row_wf(r: &rusqlite::Row) -> rusqlite::Result<(String, String, bool, String, String, String, String)> {
-        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+    fn row_wf(r: &rusqlite::Row) -> rusqlite::Result<WfRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
     }
 
-    fn to_wf(t: (String, String, bool, String, String, String, String)) -> Result<Workflow> {
+    fn to_wf(t: WfRow) -> Result<Workflow> {
         Ok(Workflow {
             id: t.0,
             name: t.1,
             active: t.2,
             nodes: serde_json::from_str(&t.3)?,
             connections: serde_json::from_str(&t.4)?,
+            settings: serde_json::from_str(&t.7).unwrap_or_default(),
             created_at: t.5,
             updated_at: t.6,
         })
@@ -238,16 +269,13 @@ impl Db {
 
     pub fn list_workflows(&self) -> Result<Vec<Workflow>> {
         let c = self.c();
-        let mut st = c.prepare("SELECT id,name,active,nodes,connections,created_at,updated_at FROM workflows ORDER BY updated_at DESC")?;
+        let mut st = c.prepare(&format!("SELECT {WF_COLS} FROM workflows ORDER BY updated_at DESC"))?;
         let rows = st.query_map([], Self::row_wf)?.collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(Self::to_wf).collect()
     }
 
     pub fn get_workflow(&self, id: &str) -> Result<Option<Workflow>> {
-        let row = self
-            .c()
-            .query_row("SELECT id,name,active,nodes,connections,created_at,updated_at FROM workflows WHERE id=?1", [id], Self::row_wf)
-            .optional()?;
+        let row = self.c().query_row(&format!("SELECT {WF_COLS} FROM workflows WHERE id=?1"), [id], Self::row_wf).optional()?;
         row.map(Self::to_wf).transpose()
     }
 
@@ -261,9 +289,9 @@ impl Db {
         }
         wf.updated_at = ts;
         self.c().execute(
-            "INSERT INTO workflows (id,name,active,nodes,connections,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)
+            "INSERT INTO workflows (id,name,active,nodes,connections,created_at,updated_at,settings) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, active=excluded.active, nodes=excluded.nodes,
-             connections=excluded.connections, updated_at=excluded.updated_at",
+             connections=excluded.connections, updated_at=excluded.updated_at, settings=excluded.settings",
             params![
                 wf.id,
                 wf.name,
@@ -271,7 +299,8 @@ impl Db {
                 serde_json::to_string(&wf.nodes)?,
                 serde_json::to_string(&wf.connections)?,
                 wf.created_at,
-                wf.updated_at
+                wf.updated_at,
+                serde_json::to_string(&wf.settings)?
             ],
         )?;
         Ok(())
@@ -391,6 +420,55 @@ impl Db {
 
     pub fn delete_credential(&self, id: &str) -> Result<bool> {
         Ok(self.c().execute("DELETE FROM credentials WHERE id=?1", [id])? > 0)
+    }
+
+    // ------------------------------------------------------------ pinned data (sealed by the caller)
+
+    pub fn set_pin(&self, wf_id: &str, node_id: &str, sealed: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO pins (workflow_id,node_id,data,updated_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(workflow_id,node_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            params![wf_id, node_id, sealed, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_pin(&self, wf_id: &str, node_id: &str) -> Result<bool> {
+        Ok(self.c().execute("DELETE FROM pins WHERE workflow_id=?1 AND node_id=?2", params![wf_id, node_id])? > 0)
+    }
+
+    pub fn list_pins(&self, wf_id: &str) -> Result<Vec<(String, String)>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT node_id, data FROM pins WHERE workflow_id=?1")?;
+        let rows = st.query_map([wf_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_pins_for(&self, wf_id: &str) -> Result<()> {
+        self.c().execute("DELETE FROM pins WHERE workflow_id=?1", [wf_id])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ variables
+
+    pub fn list_variables(&self) -> Result<Vec<(String, String, String, String)>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT key, value, description, updated_at FROM variables ORDER BY key")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_variable(&self, key: &str, value: &str, description: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO variables (key,value,description,updated_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, description=excluded.description, updated_at=excluded.updated_at",
+            params![key, value, description, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_variable(&self, key: &str) -> Result<bool> {
+        Ok(self.c().execute("DELETE FROM variables WHERE key=?1", [key])? > 0)
     }
 
     // ------------------------------------------------------------ settings

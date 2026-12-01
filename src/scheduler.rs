@@ -58,7 +58,7 @@ pub fn sync(state: Arc<AppState>, wf: &Workflow) {
                     Ok(Some(w)) if w.active => w,
                     _ => return,
                 };
-                let req = RunRequest { workflow: wf, mode: "schedule".into(), start_node: Some(node_id.clone()), trigger_items: None, depth: 0 };
+                let req = RunRequest { workflow: wf, mode: "schedule".into(), start_node: Some(node_id.clone()), trigger_items: None, depth: 0, pins: Default::default() };
                 let res = engine::run_and_record(&st, req, "scheduler").await;
                 if res.status != "success" {
                     tracing::warn!("scheduled execution {} of workflow {wf_id} failed", res.execution_id);

@@ -137,6 +137,10 @@ pub fn router(state: S) -> Router {
         .route("/workflows/{id}", get(get_workflow).put(update_workflow).delete(delete_workflow))
         .route("/workflows/{id}/activate", post(activate_workflow))
         .route("/workflows/{id}/run", post(run_workflow))
+        .route("/workflows/{id}/pins", get(list_pins))
+        .route("/workflows/{id}/pins/{node_id}", axum::routing::put(set_pin).delete(delete_pin))
+        .route("/variables", get(list_variables))
+        .route("/variables/{key}", axum::routing::put(set_variable).delete(delete_variable))
         .route("/executions", get(list_executions))
         .route("/executions/{id}", get(get_execution).delete(delete_execution))
         .route("/credentials", get(list_credentials).post(create_credential))
@@ -424,11 +428,28 @@ fn validate_activation(st: &AppState, wf: &Workflow) -> R<()> {
     Ok(())
 }
 
+/// The error workflow must exist, have an Error Trigger and not be the workflow itself.
+fn validate_settings(st: &AppState, wf: &Workflow) -> R<()> {
+    let ew = wf.settings.error_workflow.trim();
+    if ew.is_empty() {
+        return Ok(());
+    }
+    if ew == wf.id {
+        return Err(bad("a workflow can't be its own error workflow"));
+    }
+    let target = st.db.get_workflow(ew)?.ok_or_else(|| bad("the error workflow doesn't exist"))?;
+    if !target.nodes.iter().any(|n| n.node_type == "errorTrigger") {
+        return Err(bad(format!("'{}' has no Error Trigger node", target.name)));
+    }
+    Ok(())
+}
+
 async fn create_workflow(State(st): State<S>, auth: AuthUser, Json(mut wf): Json<Workflow>) -> R<Json<Workflow>> {
     wf.id = String::new();
     wf.active = false;
     wf.created_at = String::new();
     wf.validate().map_err(bad)?;
+    validate_settings(&st, &wf)?;
     st.db.save_workflow(&mut wf)?;
     st.audit(&auth.user.email, "workflow.create", &wf.id, &wf.name, auth.ip.as_deref());
     Ok(Json(wf))
@@ -440,6 +461,7 @@ async fn update_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<Str
     wf.created_at = existing.created_at;
     wf.active = existing.active;
     wf.validate().map_err(bad)?;
+    validate_settings(&st, &wf)?;
     if wf.active {
         validate_activation(&st, &wf)?;
     }
@@ -454,6 +476,7 @@ async fn delete_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<Str
         return Err(not_found());
     }
     scheduler::remove(&st, &id);
+    st.db.delete_pins_for(&id)?;
     st.audit(&auth.user.email, "workflow.delete", &id, "", auth.ip.as_deref());
     Ok(Json(json!({"ok": true})))
 }
@@ -489,10 +512,95 @@ async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
     let mut wf = req.workflow.unwrap_or(saved.clone());
     wf.id = saved.id;
     wf.validate().map_err(bad)?;
-    let run = RunRequest { workflow: wf, mode: "manual".into(), start_node: req.start_node, trigger_items: None, depth: 0 };
+    let pins = engine::load_pins(&st, &wf.id);
+    let run = RunRequest { workflow: wf, mode: "manual".into(), start_node: req.start_node, trigger_items: None, depth: 0, pins };
     let actor = format!("{} ({})", auth.user.email, auth.ip.unwrap_or_default());
     let res = engine::run_and_record(&st, run, &actor).await;
     Ok(Json(json!(res)))
+}
+
+// ------------------------------------------------------------------ pinned data
+
+async fn list_pins(State(st): State<S>, _auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    Ok(Json(json!(engine::load_pins(&st, &id))))
+}
+
+#[derive(Deserialize)]
+struct PinReq {
+    items: Vec<Value>,
+}
+
+async fn set_pin(State(st): State<S>, auth: AuthUser, Path((id, node_id)): Path<(String, String)>, Json(p): Json<PinReq>) -> R<Json<Value>> {
+    st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    if node_id.is_empty() || node_id.len() > 100 {
+        return Err(bad("bad node id"));
+    }
+    let items: Vec<Value> = p.items.into_iter().map(|v| if v.is_object() { v } else { json!({ "value": v }) }).collect();
+    let text = serde_json::to_string(&items).map_err(anyhow::Error::from)?;
+    if text.len() > 1_000_000 {
+        return Err(bad("pinned data is limited to 1 MB"));
+    }
+    st.db.set_pin(&id, &node_id, &st.vault.seal(&engine::pin_aad(&id, &node_id), &text)?)?;
+    st.audit(&auth.user.email, "pin.set", &id, &format!("node={node_id} items={}", items.len()), auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true, "items": items.len() })))
+}
+
+async fn delete_pin(State(st): State<S>, auth: AuthUser, Path((id, node_id)): Path<(String, String)>) -> R<Json<Value>> {
+    st.db.delete_pin(&id, &node_id)?;
+    st.audit(&auth.user.email, "pin.clear", &id, &format!("node={node_id}"), auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ------------------------------------------------------------------ variables
+
+fn valid_var_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 64 && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+async fn list_variables(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
+    let mut out: Vec<Value> = st
+        .db
+        .list_variables()?
+        .into_iter()
+        .map(|(k, v, d, u)| json!({ "key": k, "value": v, "description": d, "updatedAt": u, "source": "stored" }))
+        .collect();
+    for (k, v) in std::env::vars() {
+        if let Some(key) = k.strip_prefix("N8R_VAR_").filter(|k| !k.is_empty()) {
+            out.retain(|x| x["key"] != key);
+            out.push(json!({ "key": key, "value": v, "description": "set by environment variable", "source": "environment" }));
+        }
+    }
+    Ok(Json(json!(out)))
+}
+
+#[derive(Deserialize)]
+struct VarReq {
+    value: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn set_variable(State(st): State<S>, auth: AuthUser, Path(key): Path<String>, Json(v): Json<VarReq>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    if !valid_var_key(&key) {
+        return Err(bad("keys use letters, digits and _ (and don't start with a digit)"));
+    }
+    if v.value.len() > 10_000 {
+        return Err(bad("value too long"));
+    }
+    st.db.set_variable(&key, &v.value, v.description.trim())?;
+    st.audit(&auth.user.email, "variable.set", &key, "", auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_variable(State(st): State<S>, auth: AuthUser, Path(key): Path<String>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    if !st.db.delete_variable(&key)? {
+        return Err(not_found());
+    }
+    st.audit(&auth.user.email, "variable.delete", &key, "", auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true })))
 }
 
 // ------------------------------------------------------------------ executions
@@ -739,7 +847,7 @@ async fn webhook(
     let item = json!({ "headers": hdrs, "query": query, "body": body_json, "method": method.as_str(), "path": path });
 
     let actor = format!("webhook ({})", ip.unwrap_or_default());
-    let req = RunRequest { workflow: wf, mode: "webhook".into(), start_node: Some(node.id.clone()), trigger_items: Some(vec![item]), depth: 0 };
+    let req = RunRequest { workflow: wf, mode: "webhook".into(), start_node: Some(node.id.clone()), trigger_items: Some(vec![item]), depth: 0, pins: Default::default() };
     let respond = node.parameters.get("responseMode").and_then(|v| v.as_str()).unwrap_or("lastNode");
     if respond == "onReceived" {
         let st2 = st.clone();

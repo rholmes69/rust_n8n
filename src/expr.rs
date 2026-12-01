@@ -3,7 +3,7 @@
 //! Supported inside `{{ }}`:
 //!   * fast-path property access: `$json.a.b[0]`, `$json["key with space"]`,
 //!     `$node["Node Name"].json.field`, `$now`, `$today`, `$itemIndex`,
-//!     `$execution.id`, `$workflow.id`, `$workflow.name`
+//!     `$execution.id`, `$workflow.id`, `$workflow.name`, `$vars.KEY`
 //!   * anything else is evaluated as a sandboxed Rhai expression with the same
 //!     variables (without the leading `$`), e.g. `{{ $json.count * 2 }}` or
 //!     `{{ "Hello " + $json.name }}`.
@@ -24,6 +24,8 @@ pub struct ExprCtx<'a> {
     pub execution_id: &'a str,
     pub workflow_id: &'a str,
     pub workflow_name: &'a str,
+    /// `$vars` — instance variables (see the Variables page / N8R_VAR_*).
+    pub vars: &'a Map<String, Value>,
 }
 
 /// Recursively resolve every string inside `v`.
@@ -94,6 +96,7 @@ fn root_value(name: &str, ctx: &ExprCtx) -> Option<Value> {
         "execution" => serde_json::json!({ "id": ctx.execution_id }),
         "workflow" => serde_json::json!({ "id": ctx.workflow_id, "name": ctx.workflow_name }),
         "node" => node_map(ctx),
+        "vars" => Value::Object(ctx.vars.clone()),
         _ => return None,
     })
 }
@@ -178,11 +181,11 @@ fn engine() -> &'static rhai::Engine {
 fn eval_rhai(expr: &str, ctx: &ExprCtx) -> Result<Value> {
     let re = {
         static RE: OnceLock<regex::Regex> = OnceLock::new();
-        RE.get_or_init(|| regex::Regex::new(r"\$(json|node|now|today|itemIndex|execution|workflow)\b").unwrap())
+        RE.get_or_init(|| regex::Regex::new(r"\$(json|node|now|today|itemIndex|execution|workflow|vars)\b").unwrap())
     };
     let src = re.replace_all(expr, "$1").to_string();
     let mut scope = rhai::Scope::new();
-    for name in ["json", "now", "today", "itemIndex", "execution", "workflow", "node"] {
+    for name in ["json", "now", "today", "itemIndex", "execution", "workflow", "node", "vars"] {
         if src.contains(name) {
             let v = root_value(name, ctx).unwrap_or(Value::Null);
             scope.push_dynamic(name, rhai::serde::to_dynamic(&v).map_err(|e| anyhow!("{e}"))?);
@@ -205,7 +208,8 @@ mod tests {
     fn with_ctx<F: FnOnce(&ExprCtx)>(item: Value, f: F) {
         let mut outs = HashMap::new();
         outs.insert("HTTP Request".to_string(), vec![json!({"status": 200, "body": {"ok": true}})]);
-        let ctx = ExprCtx { item: &item, item_index: 3, node_outputs: &outs, execution_id: "e1", workflow_id: "w1", workflow_name: "Test" };
+        let vars: Map<String, Value> = serde_json::from_value(json!({"API_BASE": "https://x.test"})).unwrap();
+        let ctx = ExprCtx { item: &item, item_index: 3, node_outputs: &outs, execution_id: "e1", workflow_id: "w1", workflow_name: "Test", vars: &vars };
         f(&ctx);
     }
 
@@ -219,6 +223,8 @@ mod tests {
             assert_eq!(resolve_str("{{ $itemIndex }}", c).unwrap(), json!(3));
             assert_eq!(resolve_str("{{ $json.missing }}", c).unwrap(), Value::Null);
             assert_eq!(resolve_str("no expr", c).unwrap(), json!("no expr"));
+            assert_eq!(resolve_str("{{ $vars.API_BASE }}/items", c).unwrap(), json!("https://x.test/items"));
+            assert_eq!(resolve_str("{{ $vars.API_BASE + \"/v2\" }}", c).unwrap(), json!("https://x.test/v2"));
         });
     }
 

@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::Sender;
 
 use crate::engine::{self, RunRequest};
-use crate::models::{Connection, Node, Workflow};
+use crate::models::{Connection, Node, NodeSettings, Workflow, WorkflowSettings};
 use crate::nodes;
 use crate::AppState;
 
@@ -180,6 +180,8 @@ pub struct Draft {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub connections: Vec<Connection>,
+    #[serde(default)]
+    pub settings: WorkflowSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +222,17 @@ fn tool(name: &str, desc: &str, params: Value) -> Value {
     json!({ "type": "function", "function": { "name": name, "description": desc, "parameters": params } })
 }
 
+fn settings_schema() -> Value {
+    json!({ "type": "object", "description": "node settings",
+        "properties": {
+            "retryOnFail": { "type": "boolean" },
+            "maxTries": { "type": "integer", "description": "1-10, default 3" },
+            "waitBetweenTries": { "type": "integer", "description": "milliseconds, default 1000" },
+            "onError": { "type": "string", "enum": ["stop", "continue"] },
+            "notes": { "type": "string" }
+        } })
+}
+
 /// The tools the model may call. `test_run` is only offered when the user allowed runs.
 pub fn tools(allow_run: bool) -> Vec<Value> {
     let out_desc = "output of the source node: its label (\"true\"/\"false\" for If) or index; default the first";
@@ -252,7 +265,8 @@ pub fn tools(allow_run: bool) -> Vec<Value> {
                     "name": { "type": "string" },
                     "parameters": { "type": "object" },
                     "new_name": { "type": "string" },
-                    "disabled": { "type": "boolean" }
+                    "disabled": { "type": "boolean" },
+                    "settings": settings_schema()
                 }),
                 &["name"],
             ),
@@ -276,6 +290,12 @@ pub fn tools(allow_run: bool) -> Vec<Value> {
             obj(json!({ "from": { "type": "string" }, "to": { "type": "string" } }), &["from", "to"]),
         ),
         tool("rename_workflow", "Rename the workflow.", obj(json!({ "name": { "type": "string" } }), &["name"])),
+        tool(
+            "set_error_workflow",
+            "Choose the workflow (it must start with an Error Trigger) that runs when this workflow fails in production; empty to clear.",
+            obj(json!({ "workflow": { "type": "string", "description": "name or id" } }), &["workflow"]),
+        ),
+        tool("list_variables", "Instance variables usable as {{ $vars.KEY }} (keys and descriptions).", obj(json!({}), &[])),
         tool("list_workflows", "Other saved workflows (id, name, active, whether they can be called as a sub-workflow).", obj(json!({}), &[])),
         tool("list_credentials", "Stored credentials (id, name, type) that nodes can reference. Secrets are never shown.", obj(json!({}), &[])),
         tool(
@@ -347,9 +367,11 @@ impl Session {
         json!({
             "name": self.wf.name,
             "active": self.wf.active,
+            "errorWorkflow": self.state.db.get_workflow(&self.wf.settings.error_workflow).ok().flatten().map(|w| w.name),
             "nodes": self.wf.nodes.iter().map(|n| {
                 let mut v = json!({ "name": n.name, "type": n.node_type, "parameters": n.parameters });
                 if n.disabled { v["disabled"] = json!(true); }
+                if !n.settings.is_default() { v["settings"] = json!(n.settings); }
                 v
             }).collect::<Vec<_>>(),
             "connections": self.wf.connections.iter().map(|c| {
@@ -546,6 +568,7 @@ impl Session {
                     position: self.place(after),
                     parameters: params,
                     disabled: false,
+                    settings: Default::default(),
                 };
                 let id = node.id.clone();
                 self.wf.nodes.push(node);
@@ -575,12 +598,24 @@ impl Session {
                     self.wf.nodes[i].name = nn.clone();
                     done.push(format!("renamed to '{nn}'"));
                 }
+                if let Some(Value::Object(m)) = a.get("settings") {
+                    let mut cur = serde_json::to_value(&self.wf.nodes[i].settings)?;
+                    for (k, v) in m {
+                        cur[k] = v.clone();
+                    }
+                    let ns: NodeSettings = serde_json::from_value(cur).map_err(|e| anyhow!("bad settings: {e}"))?;
+                    if !["", "stop", "continue"].contains(&ns.on_error.as_str()) {
+                        bail!("onError must be stop or continue");
+                    }
+                    self.wf.nodes[i].settings = ns;
+                    done.push("updated settings".into());
+                }
                 if let Some(d) = a.get("disabled").and_then(|v| v.as_bool()) {
                     self.wf.nodes[i].disabled = d;
                     done.push(if d { "disabled".into() } else { "enabled".into() });
                 }
                 if done.is_empty() {
-                    bail!("nothing to change: give parameters, new_name or disabled");
+                    bail!("nothing to change: give parameters, new_name, disabled or settings");
                 }
                 Ok((format!("'{}': {}", self.wf.nodes[i].name, done.join("; ")), true))
             }
@@ -628,6 +663,26 @@ impl Session {
                 }
                 self.wf.name = n.clone();
                 Ok((format!("workflow renamed to '{n}'"), true))
+            }
+            "set_error_workflow" => {
+                let w = s("workflow");
+                if w.is_empty() {
+                    self.wf.settings.error_workflow.clear();
+                    return Ok(("error workflow cleared".into(), true));
+                }
+                let id = self.resolve_workflow(&w)?;
+                let target = self.state.db.get_workflow(&id)?.ok_or_else(|| anyhow!("not found"))?;
+                if !target.nodes.iter().any(|n| n.node_type == "errorTrigger") {
+                    bail!("'{}' has no Error Trigger node; add one to it first", target.name);
+                }
+                self.wf.settings.error_workflow = id;
+                Ok((format!("error workflow set to '{}'", target.name), true))
+            }
+            "list_variables" => {
+                let vars = engine::load_vars(&self.state);
+                let descs: std::collections::HashMap<String, String> = self.state.db.list_variables()?.into_iter().map(|(k, _, d, _)| (k, d)).collect();
+                let list: Vec<Value> = vars.keys().map(|k| json!({ "key": k, "description": descs.get(k).cloned().unwrap_or_default() })).collect();
+                Ok((if list.is_empty() { "no variables defined".into() } else { json!(list).to_string() }, false))
             }
             "list_workflows" => {
                 let list: Vec<Value> = self
@@ -689,7 +744,8 @@ impl Session {
                     x if x.is_empty() => None,
                     x => Some(self.wf.nodes[self.find(&x)?].id.clone()),
                 };
-                let req = RunRequest { workflow: self.wf.clone(), mode: "copilot".into(), start_node: start, trigger_items: None, depth: 0 };
+                let pins = engine::load_pins(&self.state, &self.wf.id);
+                let req = RunRequest { workflow: self.wf.clone(), mode: "copilot".into(), start_node: start, trigger_items: None, depth: 0, pins };
                 let res = engine::run_and_record(&self.state, req, &self.actor).await;
                 let runs = serde_json::to_value(&res.node_runs)?;
                 Ok((
@@ -819,6 +875,10 @@ Rules:\n\
   connect from the rule's name or \"fallback\". Loop Over Items (splitInBatches): process items from its 'loop' output and \
   connect the last node of the loop back into it; results leave on 'done'. Reuse logic with Execute Workflow \
   (workflowId = another workflow's name) — the called workflow needs a workflowTrigger.\n\
+- Reliability: for flaky calls set node settings {{retryOnFail: true, maxTries, waitBetweenTries}}; onError \"continue\" passes \
+  items on with an `error` field instead of failing. To be alerted on failures, set_error_workflow to a workflow that \
+  starts with an errorTrigger (its item has execution.error, execution.lastNode, workflow.name).\n\
+- Use {{{{ $vars.KEY }}}} for environment-specific values such as base URLs (list_variables); never for secrets.\n\
 - Schedule cron has 6 fields: sec min hour day month weekday, e.g. \"0 0 8 * * Mon-Fri\".\n\
 - Your edits change the editor's draft; the user saves with Save. You can't save, activate or delete the workflow.\n\
 - To debug, read get_executions / get_execution{run}. Run results show item counts and field names{data}.\n\n\
@@ -974,6 +1034,8 @@ fn describe(name: &str, a: &Value) -> String {
         "list_node_types" => "📖 node reference".into(),
         "list_credentials" => "🔑 list credentials".into(),
         "list_workflows" => "📚 list workflows".into(),
+        "list_variables" => "🔧 list variables".into(),
+        "set_error_workflow" => format!("🚨 error workflow → '{}'", s("workflow")),
         "get_executions" => "📜 recent executions".into(),
         "get_execution" => "🔍 inspect execution".into(),
         other => other.to_string(),
@@ -1010,6 +1072,7 @@ pub async fn run(state: Arc<AppState>, actor: Actor, req: ChatRequest, tx: Sende
         active: saved.active,
         nodes: req.workflow.nodes,
         connections: req.workflow.connections,
+        settings: req.workflow.settings,
         created_at: saved.created_at,
         updated_at: saved.updated_at,
     };
@@ -1066,7 +1129,7 @@ pub async fn run(state: Arc<AppState>, actor: Actor, req: ChatRequest, tx: Sende
                 Ok((text, changed)) => {
                     if changed {
                         session.changed = true;
-                        let draft = json!({ "name": session.wf.name, "nodes": session.wf.nodes, "connections": session.wf.connections });
+                        let draft = json!({ "name": session.wf.name, "nodes": session.wf.nodes, "connections": session.wf.connections, "settings": session.wf.settings });
                         if !emit(&tx, json!({ "type": "workflow", "workflow": draft })).await {
                             break 'outer;
                         }
@@ -1126,7 +1189,7 @@ mod tests {
 
     fn session() -> Session {
         let state = Arc::new(crate::test_state());
-        let wf = Workflow { id: "w1".into(), name: "T".into(), active: false, nodes: vec![], connections: vec![], created_at: String::new(), updated_at: String::new() };
+        let wf = Workflow { settings: Default::default(), id: "w1".into(), name: "T".into(), active: false, nodes: vec![], connections: vec![], created_at: String::new(), updated_at: String::new() };
         Session { state, wf, changed: false, allow_run: true, share: false, actor: "test".into() }
     }
 
