@@ -157,3 +157,4 @@ svg.chart text.axis { font-size: 9px; fill: var(--muted); }
 .tpl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
 .tpl { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
 .cp-voice { font-size: 12px; color: var(--accent); min-height: 16px; margin-top: 4px; }
+.cond-row { grid-template-columns: 1fr 92px 1.2fr auto; }
