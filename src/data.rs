@@ -97,6 +97,57 @@ pub async fn pg_client(cred: &Value) -> Result<tokio_postgres::Client> {
     }
 }
 
+/// Opens a connection that also delivers LISTEN/NOTIFY messages. The receiver
+/// closes when the connection drops.
+pub async fn pg_listener(cred: &Value) -> Result<(tokio_postgres::Client, tokio::sync::mpsc::UnboundedReceiver<tokio_postgres::Notification>)> {
+    use futures::StreamExt;
+    let mut cfg = tokio_postgres::Config::new();
+    cfg.host(&s(cred, "host"))
+        .port(port(cred, 5432))
+        .dbname(&s(cred, "database"))
+        .user(&s(cred, "username"))
+        .password(s(cred, "password"))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .keepalives_idle(Duration::from_secs(60))
+        .application_name("n8r-trigger");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    fn pump<S, T>(mut conn: tokio_postgres::Connection<S, T>, tx: tokio::sync::mpsc::UnboundedSender<tokio_postgres::Notification>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let mut stream = futures::stream::poll_fn(move |cx| conn.poll_message(cx));
+            while let Some(msg) = stream.next().await {
+                match msg {
+                    Ok(tokio_postgres::AsyncMessage::Notification(n)) => {
+                        if tx.send(n).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!("PostgreSQL listener connection: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    let client = if s(cred, "tls") == "off" {
+        let (c, conn) = cfg.connect(tokio_postgres::NoTls).await.map_err(|e| anyhow!("PostgreSQL: {e}"))?;
+        pump(conn, tx);
+        c
+    } else {
+        cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
+        let tls = tokio_postgres_rustls::MakeRustlsConnect::new((*crate::messaging::tls_config()?).clone());
+        let (c, conn) = cfg.connect(tls).await.map_err(|e| anyhow!("PostgreSQL: {e}"))?;
+        pump(conn, tx);
+        c
+    };
+    Ok((client, rx))
+}
+
 /// Runs one parameterised statement on an open connection. Values are converted
 /// to the types PostgreSQL expects for each `$n`.
 pub async fn pg_exec(client: &tokio_postgres::Client, sql: &str, params: &[Value], select: bool, max_rows: usize) -> Result<Vec<Value>> {

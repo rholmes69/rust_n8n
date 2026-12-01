@@ -912,6 +912,14 @@ impl Db {
         Ok(())
     }
 
+    /// (key, value) of every setting whose key starts with `prefix`.
+    pub fn settings_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        let rows = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn delete_setting(&self, key: &str) -> Result<()> {
         self.c().execute("DELETE FROM settings WHERE key=?1", [key])?;
         Ok(())

@@ -922,9 +922,9 @@ async fn get_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
 
 /// Validation required before a workflow can be active.
 fn validate_activation(st: &AppState, wf: &Workflow) -> R<()> {
-    let triggers: Vec<_> = wf.nodes.iter().filter(|n| !n.disabled && matches!(n.node_type.as_str(), "webhook" | "schedule" | "emailTrigger" | "hl7Trigger")).collect();
+    let triggers: Vec<_> = wf.nodes.iter().filter(|n| !n.disabled && matches!(n.node_type.as_str(), "webhook" | "schedule" | "emailTrigger" | "hl7Trigger" | "postgresTrigger")).collect();
     if triggers.is_empty() {
-        return Err(bad("an active workflow needs an enabled Webhook, Schedule, Email or HL7 trigger"));
+        return Err(bad("an active workflow needs an enabled Webhook, Schedule, Email, HL7 or Postgres trigger"));
     }
     let others = st.db.list_workflows()?;
     for n in triggers {
@@ -942,6 +942,18 @@ fn validate_activation(st: &AppState, wf: &Workflow) -> R<()> {
                 if o.nodes.iter().any(|on| on.node_type == "hl7Trigger" && !on.disabled && on.parameters.get("port").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(2575.0) == port) {
                     return Err(bad(format!("port {port} is already used by active workflow '{}'", o.name)));
                 }
+            }
+        } else if n.node_type == "postgresTrigger" {
+            let cfg = crate::postgres::TriggerConfig::from_params(&n.parameters);
+            if cfg.cred_id.is_empty() {
+                return Err(bad(format!("'{}': choose a PostgreSQL credential", n.name)));
+            }
+            match cfg.mode.as_str() {
+                "channel" if cfg.channel.is_empty() => return Err(bad(format!("'{}': enter the channel to listen on", n.name))),
+                "rowChanges" | "poll" if cfg.table.is_empty() => return Err(bad(format!("'{}': choose a table", n.name))),
+                "poll" if cfg.cursor.is_empty() => return Err(bad(format!("'{}': choose the column that increases with each new row", n.name))),
+                "rowChanges" | "poll" | "channel" => {}
+                other => return Err(bad(format!("'{}': unknown mode '{other}'", n.name))),
             }
         } else if n.node_type == "emailTrigger" {
             if p("credentialId").is_empty() {
