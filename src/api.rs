@@ -656,6 +656,23 @@ fn credential_type_list() -> Value {
             {"name": "username", "label": "User (SQL login, or DOMAIN\\user / blank for Windows auth when n8r runs on Windows)"},
             {"name": "password", "label": "Password", "secret": true},
             {"name": "tls", "label": "TLS: on (verify), trust (accept self-signed) or off"}]},
+        {"type": "fhir", "displayName": "FHIR server", "fields": [
+            {"name": "baseUrl", "label": "Base URL, e.g. https://fhir.example.org/api/FHIR/R4"},
+            {"name": "auth", "label": "Auth: none, bearer, basic, clientCredentials or smartBackend"},
+            {"name": "token", "label": "Bearer token (bearer)", "secret": true},
+            {"name": "username", "label": "User (basic)"}, {"name": "password", "label": "Password (basic)", "secret": true},
+            {"name": "tokenUrl", "label": "Token URL (clientCredentials / smartBackend)"},
+            {"name": "clientId", "label": "Client ID"}, {"name": "clientSecret", "label": "Client secret (clientCredentials)", "secret": true},
+            {"name": "privateKey", "label": "Private key PEM (smartBackend, RS384)", "secret": true, "multiline": true},
+            {"name": "scope", "label": "Scope, e.g. system/Patient.read system/Observation.read"}]},
+        {"type": "entraApp", "displayName": "Microsoft Entra app (Graph)", "fields": [
+            {"name": "tenantId", "label": "Tenant ID"}, {"name": "clientId", "label": "Application (client) ID"},
+            {"name": "clientSecret", "label": "Client secret", "secret": true}]},
+        {"type": "ldap", "displayName": "Active Directory (LDAP)", "fields": [
+            {"name": "url", "label": "URL, e.g. ldaps://dc01.delta.local:636"},
+            {"name": "bindDn", "label": "Bind user, e.g. svc-n8r@delta.local"},
+            {"name": "password", "label": "Password", "secret": true},
+            {"name": "baseDn", "label": "Base DN, e.g. DC=delta,DC=local"}]},
         {"type": "sftp", "displayName": "SFTP", "fields": [
             {"name": "host", "label": "Host"}, {"name": "port", "label": "Port (22)"}, {"name": "username", "label": "User"},
             {"name": "password", "label": "Password (or use a key)", "secret": true},
@@ -901,14 +918,28 @@ async fn get_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
 
 /// Validation required before a workflow can be active.
 fn validate_activation(st: &AppState, wf: &Workflow) -> R<()> {
-    let triggers: Vec<_> = wf.nodes.iter().filter(|n| !n.disabled && matches!(n.node_type.as_str(), "webhook" | "schedule" | "emailTrigger")).collect();
+    let triggers: Vec<_> = wf.nodes.iter().filter(|n| !n.disabled && matches!(n.node_type.as_str(), "webhook" | "schedule" | "emailTrigger" | "hl7Trigger")).collect();
     if triggers.is_empty() {
-        return Err(bad("an active workflow needs an enabled Webhook, Schedule or Email trigger"));
+        return Err(bad("an active workflow needs an enabled Webhook, Schedule, Email or HL7 trigger"));
     }
     let others = st.db.list_workflows()?;
     for n in triggers {
         let p = |k: &str| n.parameters.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if n.node_type == "emailTrigger" {
+        if n.node_type == "hl7Trigger" {
+            let port = n.parameters.get("port").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(2575.0);
+            if !(1.0..=65535.0).contains(&port) || port.fract() != 0.0 {
+                return Err(bad(format!("'{}': invalid port", n.name)));
+            }
+            let addr = p("bindAddress");
+            if !addr.is_empty() && addr.parse::<std::net::IpAddr>().is_err() {
+                return Err(bad(format!("'{}': listen address must be an IP address", n.name)));
+            }
+            for o in others.iter().filter(|o| o.active && o.id != wf.id) {
+                if o.nodes.iter().any(|on| on.node_type == "hl7Trigger" && !on.disabled && on.parameters.get("port").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(2575.0) == port) {
+                    return Err(bad(format!("port {port} is already used by active workflow '{}'", o.name)));
+                }
+            }
+        } else if n.node_type == "emailTrigger" {
             if p("credentialId").is_empty() {
                 return Err(bad(format!("'{}': choose an IMAP credential", n.name)));
             }

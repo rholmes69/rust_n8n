@@ -15,8 +15,8 @@ cron scheduler and a drag-and-drop browser editor.
 | Area | What you get |
 |---|---|
 | Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
-| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow, Error Trigger, Email (IMAP) |
-| Actions | HTTP Request, SQL Database, SFTP, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
+| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow, Error Trigger, Email (IMAP), HL7 Listener (MLLP) |
+| Actions | HTTP Request, FHIR, HL7 v2, SQL Database, SFTP, Microsoft Entra ID, Active Directory, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
 | ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
 | Storage | Embedded SQLite (WAL) — nothing else to install |
@@ -121,6 +121,11 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | Slack | Posts a message through an incoming webhook (`slackWebhook`) or a bot token + channel (`slackBot`). |
 | SQL Database | PostgreSQL, MySQL/MariaDB or Microsoft SQL Server (`postgres` / `mysql` / `mssql` credential). *select* returns rows as items (numbers, dates, JSON, decimals mapped sensibly); *execute* returns `rowsAffected` (and `lastInsertId` on MySQL). Values go in **Parameters** — `$1` (PostgreSQL), `?` (MySQL), `@P1` (SQL Server); the SQL text is never built from expressions, so item data can't inject SQL. SQL Server supports SQL logins, and Windows authentication (`DOMAIN\user`, or blank for the service account) when n8r runs on Windows. TLS on by default. |
 | SFTP | list (with `*.csv`-style filter), download (text or base64), upload, rename/move, delete, mkdir (`sftp` credential: password or private key). The server's **host key fingerprint must be pinned** in the credential — the first connection without one fails and shows the fingerprint to verify. Files up to 25 MB. Typical pickup flow: Schedule → SFTP list → Loop Over Items → SFTP download → … → SFTP rename into `done/`. |
+| FHIR | FHIR R4 read / search (follows `next` pages, one item per resource) / create / update / delete (`fhir` credential). Auth: none, bearer, basic, OAuth2 client credentials, or **SMART Backend Services** (JWT client assertion signed RS384 with your private key — what Epic and Oracle Health use for system integrations). Tokens are cached until they expire; OperationOutcome errors are shown readably; links outside the base URL are never followed. |
+| HL7 v2 | **parse** (→ `messageType`, `triggerEvent`, `controlId`, `patient {id, name, dob, sex}`, `values {"PID.5.1": …}`, `segments`), **build** from JSON segments (escaping handled), **ack** (AA/AE/AR), **send** over MLLP and wait for the ACK. |
+| HL7 Listener (MLLP) | Trigger: listens on a TCP port while active (default `127.0.0.1:2575`), runs the workflow once per message and replies AA, or AE/AR on failure (no data in the ACK). Optional sender IP allow-list. MLLP has no encryption — keep it on a trusted network/VPN or behind stunnel. |
+| Microsoft Entra ID | Microsoft Graph (app-only, `entraApp` credential): get/find users, disable/enable, revoke sessions, list a user's groups, add/remove group members, list group members. Needs Graph application permissions (e.g. `User.ReadWrite.All`, `GroupMember.ReadWrite.All`) with admin consent. |
+| Active Directory (LDAP) | On-prem AD over LDAPS (or StartTLS — passwords are never sent in clear): find user, search with a filter (values from expressions are LDAP-escaped automatically), disable/enable accounts (`userAccountControl`), add/remove group members. |
 | Switch | Routes each item by rules: every rule (name → value) becomes an output; first match wins unless *Send to every matching rule*; unmatched items go to *fallback*. |
 | Loop Over Items | Splits items into batches on its **loop** output; connect the end of the loop back into it. When all batches are processed, the collected results leave on **done**. |
 | Execute Workflow | Calls another workflow that starts with **When Called by Another Workflow**, once with all items or once per item, and returns its last node's output. Sub-runs are recorded as `subworkflow` executions; nesting is limited to 5 levels. |
@@ -350,6 +355,8 @@ src/
   scheduler.rs  cron triggers, retention/housekeeping
   metrics.rs    Prometheus counters for /metrics
   messaging.rs  SMTP, IMAP, Teams and Slack
+  healthcare.rs FHIR client (SMART backend auth), HL7 v2, MLLP
+  directory.rs  Microsoft Graph (Entra ID) and Active Directory (LDAP)
   data.rs       SQL databases (PostgreSQL, MySQL, SQL Server) and SFTP
   outbound.rs   outbound allow-list / PHI host policy, syslog forwarding
   auth.rs       TOTP two-factor authentication and OpenID Connect single sign-on
@@ -372,7 +379,7 @@ The editor builds the parameter form from the description automatically.
 
 ## Roadmap
 
-Ideas for next steps: more integrations (FHIR/HL7),
+Ideas for next steps: more integrations (Epic-specific APIs, DICOM, X12 EDI),
 SAML, API keys, queue mode with multiple workers.
 
 ## License

@@ -68,6 +68,13 @@ pub fn sync(state: Arc<AppState>, wf: &Workflow) {
             }
         }));
     }
+    for node in wf.nodes.iter().filter(|n| n.node_type == "hl7Trigger" && !n.disabled) {
+        let p = |k: &str| node.parameters.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        let port = p("port").as_f64().or_else(|| p("port").as_str().and_then(|s| s.parse().ok())).unwrap_or(2575.0) as u16;
+        let bind = p("bindAddress").as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1").to_string();
+        let allowed: Vec<String> = p("allowedIps").as_str().unwrap_or("").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        handles.push(tokio::spawn(hl7_listener(state.clone(), wf.id.clone(), node.id.clone(), bind, port, allowed)));
+    }
     for node in wf.nodes.iter().filter(|n| n.node_type == "emailTrigger" && !n.disabled) {
         let st = state.clone();
         let wf_id = wf.id.clone();
@@ -97,6 +104,50 @@ pub fn sync(state: Arc<AppState>, wf: &Workflow) {
     }
     if !handles.is_empty() {
         map.insert(wf.id.clone(), handles);
+    }
+}
+
+/// MLLP listener for an HL7 Listener trigger. Each message runs the workflow and is
+/// answered with AA (success) or AE (failure, generic text — no data in the ACK).
+async fn hl7_listener(st: Arc<AppState>, wf_id: String, node_id: String, bind: String, port: u16, allowed: Vec<String>) {
+    use tokio::io::AsyncWriteExt;
+    let listener = match tokio::net::TcpListener::bind((bind.as_str(), port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!("HL7 listener can't listen on {bind}:{port}: {e}");
+            tracing::error!("{msg}");
+            st.audit("hl7-listener", "trigger.error", &wf_id, &msg, None);
+            return;
+        }
+    };
+    tracing::info!("HL7 listener for workflow {wf_id} on {bind}:{port}");
+    loop {
+        let Ok((mut sock, peer)) = listener.accept().await else { continue };
+        let ip = peer.ip().to_string();
+        if !allowed.is_empty() && !allowed.contains(&ip) {
+            st.audit("hl7-listener", "hl7.rejected", &wf_id, &format!("sender {ip} not allowed"), Some(&ip));
+            continue; // drop the connection
+        }
+        let (st2, wf_id2, node_id2) = (st.clone(), wf_id.clone(), node_id.clone());
+        tokio::spawn(async move {
+            while let Ok(Some(raw)) = crate::healthcare::mllp_read(&mut sock).await {
+                let (code, text, parsed) = match crate::healthcare::parse_hl7(&raw) {
+                    Ok(parsed) => match st2.db.get_workflow(&wf_id2) {
+                        Ok(Some(wf)) if wf.active => {
+                            let req = RunRequest { workflow: wf, mode: "hl7".into(), start_node: Some(node_id2.clone()), trigger_items: Some(vec![parsed.clone()]), depth: 0, pins: Default::default() };
+                            let res = engine::run_and_record(&st2, req, &format!("hl7 ({ip})")).await;
+                            if res.status == "success" { ("AA", String::new(), parsed) } else { ("AE", format!("processing failed (execution {})", res.execution_id), parsed) }
+                        }
+                        _ => ("AR", "receiver not active".to_string(), parsed),
+                    },
+                    Err(e) => ("AR", format!("{e}"), serde_json::json!({ "values": {} })),
+                };
+                let ack = crate::healthcare::ack_for(&parsed, code, &text);
+                if sock.write_all(&crate::healthcare::mllp_frame(&ack)).await.is_err() {
+                    break;
+                }
+            }
+        });
     }
 }
 
