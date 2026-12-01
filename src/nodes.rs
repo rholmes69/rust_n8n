@@ -233,6 +233,72 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "fhir", "displayName": "FHIR", "group": "action", "color": "#e5002d",
+                "description": "Reads, searches, creates, updates or deletes FHIR R4 resources (Epic, Cerner/Oracle Health, Azure FHIR, HAPI…).",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "FHIR server credential", "kind": "credential", "credentialType": "fhir", "default": ""},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "search", "options": ["search","read","create","update","delete"]},
+                    {"name": "resourceType", "label": "Resource type", "kind": "string", "default": "Patient", "placeholder": "Patient, Observation, Encounter…"},
+                    {"name": "id", "label": "Resource id (read/update/delete)", "kind": "string", "default": ""},
+                    {"name": "searchParams", "label": "Search parameters", "kind": "fields", "default": [], "help": "e.g. identifier = {{ $json.mrn }}, _count = 50"},
+                    {"name": "resource", "label": "Resource JSON (create/update)", "kind": "json", "default": ""},
+                    {"name": "maxPages", "label": "Max result pages (search)", "kind": "number", "default": 5}
+                ]
+            }),
+            json!({
+                "type": "hl7", "displayName": "HL7 v2", "group": "action", "color": "#b5179e",
+                "description": "Parses, builds, acknowledges or sends (MLLP) HL7 v2 messages.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "parse", "options": ["parse","build","ack","send"]},
+                    {"name": "message", "label": "Message (parse/ack/send)", "kind": "text", "default": "{{ $json.raw }}"},
+                    {"name": "segments", "label": "Segments JSON (build)", "kind": "json", "default": "",
+                     "help": "[{\"name\":\"MSH\",\"fields\":[\"N8R\",\"DELTA\",…]}, {\"name\":\"PID\",\"fields\":[…]}] — MSH fields start at MSH-3; a field may be an array of components."},
+                    {"name": "ackCode", "label": "ACK code (ack)", "kind": "options", "default": "AA", "options": ["AA","AE","AR"]},
+                    {"name": "ackText", "label": "ACK text (ack)", "kind": "string", "default": ""},
+                    {"name": "host", "label": "Host (send)", "kind": "string", "default": ""},
+                    {"name": "port", "label": "Port (send)", "kind": "number", "default": 2575}
+                ]
+            }),
+            json!({
+                "type": "hl7Trigger", "displayName": "HL7 Listener (MLLP)", "group": "trigger", "color": "#b5179e",
+                "description": "Listens for HL7 v2 messages over MLLP while the workflow is active; runs once per message and replies with an ACK (AA on success, AE on failure).",
+                "inputs": 0, "outputs": ["main"],
+                "parameters": [
+                    {"name": "port", "label": "Port", "kind": "number", "default": 2575},
+                    {"name": "bindAddress", "label": "Listen on", "kind": "string", "default": "127.0.0.1", "help": "0.0.0.0 for all interfaces. MLLP has no encryption or login — keep it on a trusted network/VPN."},
+                    {"name": "allowedIps", "label": "Allowed sender IPs (comma-separated, blank = any)", "kind": "string", "default": ""}
+                ]
+            }),
+            json!({
+                "type": "entra", "displayName": "Microsoft Entra ID", "group": "action", "color": "#0078d4",
+                "description": "Looks up, enables/disables users, revokes sessions and manages group membership through Microsoft Graph.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "Entra app credential", "kind": "credential", "credentialType": "entraApp", "default": ""},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "getUser",
+                     "options": ["getUser","findUsers","disableUser","enableUser","revokeSessions","userGroups","addToGroup","removeFromGroup","groupMembers"]},
+                    {"name": "user", "label": "User (UPN or id)", "kind": "string", "default": "", "placeholder": "{{ $json.email }}"},
+                    {"name": "group", "label": "Group object ID", "kind": "string", "default": ""},
+                    {"name": "search", "label": "Search text (findUsers)", "kind": "string", "default": ""}
+                ]
+            }),
+            json!({
+                "type": "activeDirectory", "displayName": "Active Directory (LDAP)", "group": "action", "color": "#00a4ef",
+                "description": "Finds users, searches, enables/disables accounts and manages group membership in on-premises AD over LDAPS.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "LDAP credential", "kind": "credential", "credentialType": "ldap", "default": ""},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "findUser", "options": ["findUser","search","disableUser","enableUser","addToGroup","removeFromGroup"]},
+                    {"name": "user", "label": "User (sAMAccountName, UPN or email)", "kind": "string", "default": ""},
+                    {"name": "groupDn", "label": "Group DN (add/remove)", "kind": "string", "default": "", "placeholder": "CN=VPN Users,OU=Groups,DC=delta,DC=local"},
+                    {"name": "filter", "label": "LDAP filter (search)", "kind": "string", "default": "(&(objectClass=user)(department={{ $json.department }}))",
+                     "help": "Values inserted by expressions are LDAP-escaped automatically."},
+                    {"name": "baseDn", "label": "Base DN (blank = credential's)", "kind": "string", "default": ""}
+                ]
+            }),
+            json!({
                 "type": "noOp", "displayName": "No Operation", "group": "action", "color": "#b0b0b0",
                 "description": "Passes items through unchanged.",
                 "inputs": 1, "outputs": ["main"], "parameters": []
@@ -404,6 +470,14 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
         "sftp" => exec_sftp(ctx, input).await.map(|i| vec![i]),
         "teams" => exec_teams(ctx, input).await.map(|i| vec![i]),
         "slack" => exec_slack(ctx, input).await.map(|i| vec![i]),
+        "fhir" => exec_fhir(ctx, input).await.map(|i| vec![i]),
+        "hl7" => exec_hl7(ctx, input).await.map(|i| vec![i]),
+        "entra" | "activeDirectory" => exec_directory(ctx, input).await.map(|i| vec![i]),
+        "hl7Trigger" => Ok(vec![if input.is_empty() {
+            vec![crate::healthcare::parse_hl7("MSH|^~\\&|TEST|TEST|N8R|N8R|20260101000000||ADT^A01|TEST0001|P|2.5\rPID|1||TEST123^^^TEST^MR||TEST^PATIENT||19700101|U")?]
+        } else {
+            input
+        }]),
         "webhook" | "workflowTrigger" | "errorTrigger" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
         "switch" => exec_switch(ctx, input),
         "splitInBatches" => exec_split(ctx, input),
@@ -748,6 +822,131 @@ async fn exec_sftp(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
                 out.push(json!({ "path": path, "created": true }));
             }
             other => bail!("unknown operation '{other}'"),
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_fhir(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    use crate::healthcare::{bundle_entries, fhir_request, FhirCall};
+    let cred_id = expr::value_to_string(&ctx.raw("credentialId"));
+    let (_, cred) = credential_of(ctx, &["fhir"])?;
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let phi = ctx.workflow.settings.contains_phi;
+    let mut out = vec![];
+    for (i, item) in each_item(input).iter().enumerate() {
+        let rt = ctx.param_str("resourceType", item, i)?;
+        if rt.is_empty() || !rt.chars().all(|c| c.is_ascii_alphanumeric()) {
+            bail!("resource type must be a FHIR type name like Patient");
+        }
+        let id = ctx.param_str("id", item, i)?;
+        let need_id = || -> Result<String> {
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+                bail!("give a valid resource id");
+            }
+            Ok(id.clone())
+        };
+        let resource = || -> Result<Value> {
+            let v = parse_json_param(ctx.param("resource", item, i)?)?;
+            if !v.is_object() {
+                bail!("the resource must be a JSON object");
+            }
+            Ok(v)
+        };
+        let call = |method: reqwest::Method, path: String, body: Option<Value>| FhirCall { method, path, body, content_type: "application/fhir+json" };
+        match op.as_str() {
+            "read" => out.push(fhir_request(ctx.state, &cred_id, &cred, call(reqwest::Method::GET, format!("{rt}/{}", need_id()?), None), phi).await?.1),
+            "search" => {
+                let params: Vec<(String, String)> = match ctx.param("searchParams", item, i)? {
+                    Value::Array(a) => a.iter().filter_map(|f| Some((f["name"].as_str()?.trim().to_string(), expr::value_to_string(&f["value"])))).filter(|(k, _)| !k.is_empty()).collect(),
+                    _ => vec![],
+                };
+                let mut url = reqwest::Url::parse("http://x/")?;
+                url.query_pairs_mut().extend_pairs(params.iter());
+                let mut path = format!("{rt}{}", url.query().map(|q| format!("?{q}")).unwrap_or_default());
+                let max_pages = ctx.param_f64("maxPages", item, i).unwrap_or(5.0).clamp(1.0, 50.0) as usize;
+                for _ in 0..max_pages {
+                    let (_, bundle) = fhir_request(ctx.state, &cred_id, &cred, call(reqwest::Method::GET, path.clone(), None), phi).await?;
+                    let (entries, next) = bundle_entries(&bundle);
+                    out.extend(entries);
+                    match next {
+                        Some(n) => path = n,
+                        None => break,
+                    }
+                }
+            }
+            "create" => out.push(fhir_request(ctx.state, &cred_id, &cred, call(reqwest::Method::POST, rt.clone(), Some(resource()?)), phi).await?.1),
+            "update" => {
+                let mut r = resource()?;
+                r["id"] = json!(need_id()?);
+                out.push(fhir_request(ctx.state, &cred_id, &cred, call(reqwest::Method::PUT, format!("{rt}/{}", need_id()?), Some(r)), phi).await?.1);
+            }
+            "delete" => {
+                let (status, _) = fhir_request(ctx.state, &cred_id, &cred, call(reqwest::Method::DELETE, format!("{rt}/{}", need_id()?), None), phi).await?;
+                out.push(json!({ "resourceType": rt, "id": id, "deleted": true, "status": status }));
+            }
+            other => bail!("unknown FHIR operation '{other}'"),
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_hl7(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    use crate::healthcare as hc;
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let mut out = vec![];
+    for (i, item) in each_item(input).iter().enumerate() {
+        match op.as_str() {
+            "parse" => out.push(hc::parse_hl7(&ctx.param_str("message", item, i)?)?),
+            "build" => {
+                let segs = parse_json_param(ctx.param("segments", item, i)?)?;
+                let arr = segs.as_array().ok_or_else(|| anyhow!("segments must be a JSON array"))?;
+                let raw = hc::build_hl7(arr)?;
+                let mut parsed = hc::parse_hl7(&raw)?;
+                parsed["raw"] = json!(raw);
+                out.push(parsed);
+            }
+            "ack" => {
+                let msg = hc::parse_hl7(&ctx.param_str("message", item, i)?)?;
+                let ack = hc::ack_for(&msg, &expr::value_to_string(&ctx.raw("ackCode")), &ctx.param_str("ackText", item, i)?);
+                out.push(json!({ "raw": ack, "controlId": msg["controlId"] }));
+            }
+            "send" => {
+                let host = ctx.param_str("host", item, i)?;
+                let port = ctx.param_f64("port", item, i)? as u16;
+                if host.is_empty() {
+                    bail!("give the receiving system's host");
+                }
+                let msg = ctx.param_str("message", item, i)?;
+                hc::parse_hl7(&msg).context("the message to send isn't valid HL7")?;
+                out.push(hc::mllp_send(ctx.state, &host, port, &msg.replace('\n', "\r"), ctx.workflow.settings.contains_phi).await?);
+            }
+            other => bail!("unknown HL7 operation '{other}'"),
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_directory(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let is_entra = ctx.node.node_type == "entra";
+    let cred_id = expr::value_to_string(&ctx.raw("credentialId"));
+    let (_, cred) = credential_of(ctx, if is_entra { &["entraApp"] } else { &["ldap"] })?;
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let phi = ctx.workflow.settings.contains_phi;
+    let mut out = vec![];
+    for (i, item) in each_item(input).iter().enumerate() {
+        let mut p = json!({});
+        for k in ["user", "group", "search", "groupDn", "baseDn"] {
+            if !ctx.raw(k).is_null() {
+                p[k] = json!(ctx.param_str(k, item, i)?);
+            }
+        }
+        if is_entra {
+            out.extend(crate::directory::entra(ctx.state, &cred_id, &cred, &op, &p, phi).await?);
+        } else {
+            let raw = expr::value_to_string(&ctx.raw("filter"));
+            p["filter"] = json!(expr::resolve_str_escaped(&raw, &ctx.expr_ctx(item, i), crate::directory::ldap_escape)?);
+            out.extend(crate::directory::active_directory(ctx.state, &cred, &op, &p, phi).await?);
         }
     }
     Ok(out)

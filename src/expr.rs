@@ -70,6 +70,22 @@ pub fn resolve_str(s: &str, ctx: &ExprCtx) -> Result<Value> {
     Ok(Value::String(out))
 }
 
+/// Like `resolve_str` but always produces text, passing every substituted value
+/// through `escape` (e.g. LDAP filter escaping) so data can't change the syntax.
+pub fn resolve_str_escaped(s: &str, ctx: &ExprCtx, escape: fn(&str) -> String) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find("}}").ok_or_else(|| anyhow!("unterminated '{{{{' in expression"))?;
+        out.push_str(&escape(&value_to_string(&eval(after[..end].trim(), ctx)?)));
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 pub fn value_to_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

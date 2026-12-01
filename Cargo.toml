@@ -31,7 +31,7 @@ regex = "1"
 futures = "0.3"
 hmac = "0.12"
 sha1 = "0.10"
-jsonwebtoken = { version = "9", default-features = false }
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls", "rustls-native-certs", "ring", "smtp-transport", "builder", "hostname"] }
 async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
@@ -47,6 +47,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 mysql_async = { version = "0.36", default-features = false, features = ["minimal", "rustls-tls"] }
 russh = { version = "0.54", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "2"
+ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
 
 [dev-dependencies]
 
