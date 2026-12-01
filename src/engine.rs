@@ -42,6 +42,8 @@ pub struct RunRequest {
     pub mode: String,
     pub start_node: Option<String>,
     pub trigger_items: Option<Items>,
+    /// Sub-workflow nesting depth (0 for top-level runs).
+    pub depth: usize,
 }
 
 /// Pick the node an execution starts from.
@@ -64,6 +66,7 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
     let mut node_outputs: HashMap<String, Items> = HashMap::new(); // by node name, first output
     let mut last_output: Items = vec![];
     let mut error: Option<String> = None;
+    let node_state = std::sync::Mutex::new(HashMap::new());
 
     let start = match pick_start(wf, req.start_node.as_deref()) {
         Ok(s) => s,
@@ -114,12 +117,12 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
         let node_started = chrono::Utc::now().to_rfc3339();
 
         let result = if node.disabled {
-            let n_out = nodes::output_count(&node.node_type);
+            let n_out = nodes::node_outputs(node).len().max(1);
             let mut outs = vec![vec![]; n_out];
             outs[0] = inputs.into_iter().next().unwrap_or_default();
             Ok(outs)
         } else {
-            let ctx = NodeCtx { node, workflow: wf, execution_id: &execution_id, node_outputs: &node_outputs, state };
+            let ctx = NodeCtx { node, workflow: wf, execution_id: &execution_id, node_outputs: &node_outputs, state, node_state: &node_state, depth: req.depth };
             nodes::execute(&ctx, inputs).await
         };
 
@@ -196,6 +199,16 @@ fn finish(id: String, mode: String, started_at: String, node_runs: Vec<NodeRun>,
 /// Run a workflow and persist the execution record (subject to retention settings).
 pub async fn run_and_record(state: &AppState, req: RunRequest, actor: &str) -> RunResult {
     let _permit = state.exec_limit.acquire().await.expect("semaphore closed");
+    record(state, req, actor).await
+}
+
+/// A sub-workflow run: recorded like any execution, but it doesn't take another
+/// concurrency slot (its parent holds one), so nesting can't deadlock.
+pub fn run_nested<'a>(state: &'a AppState, req: RunRequest, actor: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = RunResult> + Send + 'a>> {
+    Box::pin(record(state, req, actor))
+}
+
+async fn record(state: &AppState, req: RunRequest, actor: &str) -> RunResult {
     let execution_id = uuid::Uuid::new_v4().to_string();
     let wf_id = req.workflow.id.clone();
     let wf_name = req.workflow.name.clone();
@@ -256,7 +269,7 @@ mod tests {
             ],
         };
         wf.validate().unwrap();
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
         assert_eq!(res.status, "success", "{:?}", res.error);
         assert_eq!(res.node_runs.last().unwrap().node_name, "Merge");
         let out = &res.last_output;
@@ -278,9 +291,87 @@ mod tests {
             ],
             connections: vec![conn("Start", 0, "If", 0), conn("If", 0, "Merge", 0), conn("If", 1, "Merge", 1)],
         };
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
         assert_eq!(res.status, "success");
         assert_eq!(res.node_runs.len(), 3);
+    }
+
+    fn wf_of(nodes: Vec<Node>, connections: Vec<Connection>) -> Workflow {
+        Workflow { id: uuid::Uuid::new_v4().to_string(), name: "t".into(), active: false, created_at: String::new(), updated_at: String::new(), nodes, connections }
+    }
+    fn req(wf: Workflow) -> RunRequest {
+        RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }
+    }
+
+    #[tokio::test]
+    async fn switch_routes_by_rule() {
+        let state = crate::test_state();
+        let wf = wf_of(
+            vec![
+                node("Start", "manualTrigger", json!({"testData": "[{\"p\":\"high\"},{\"p\":\"low\"},{\"p\":\"odd\"},{\"p\":\"high\"}]"})),
+                node("Route", "switch", json!({"value": "{{ $json.p }}", "rules": [{"name": "urgent", "value": "high"}, {"name": "later", "value": "low"}]})),
+                node("U", "noOp", json!({})), node("L", "noOp", json!({})), node("F", "noOp", json!({})),
+            ],
+            vec![conn("Start", 0, "Route", 0), conn("Route", 0, "U", 0), conn("Route", 1, "L", 0), conn("Route", 2, "F", 0)],
+        );
+        let res = run(&state, req(wf), "e".into()).await;
+        assert_eq!(res.status, "success", "{:?}", res.error);
+        let route = res.node_runs.iter().find(|r| r.node_name == "Route").unwrap();
+        assert_eq!(route.outputs.iter().map(|o| o.len()).collect::<Vec<_>>(), vec![2, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn loop_over_items_in_batches() {
+        let state = crate::test_state();
+        let data: Vec<Value> = (1..=5).map(|i| json!({ "n": i })).collect();
+        let wf = wf_of(
+            vec![
+                node("Start", "manualTrigger", json!({ "testData": serde_json::to_string(&data).unwrap() })),
+                node("Loop", "splitInBatches", json!({ "batchSize": 2 })),
+                node("Work", "set", json!({ "fields": [{ "name": "doubled", "value": "{{ $json.n * 2 }}" }] })),
+                node("After", "noOp", json!({})),
+            ],
+            vec![conn("Start", 0, "Loop", 0), conn("Loop", 1, "Work", 0), conn("Work", 0, "Loop", 0), conn("Loop", 0, "After", 0)],
+        );
+        let res = run(&state, req(wf), "e".into()).await;
+        assert_eq!(res.status, "success", "{:?}", res.error);
+        let works = res.node_runs.iter().filter(|r| r.node_name == "Work").count();
+        assert_eq!(works, 3, "5 items in batches of 2");
+        assert_eq!(res.node_runs.last().unwrap().node_name, "After");
+        assert_eq!(res.last_output.len(), 5);
+        assert_eq!(res.last_output[4]["doubled"], json!(10));
+    }
+
+    #[tokio::test]
+    async fn sub_workflows_and_depth_limit() {
+        let state = crate::test_state();
+        let mut child = wf_of(
+            vec![node("Called", "workflowTrigger", json!({})), node("Tag", "set", json!({ "fields": [{ "name": "seen", "value": "yes" }] }))],
+            vec![conn("Called", 0, "Tag", 0)],
+        );
+        state.db.save_workflow(&mut child).unwrap();
+        let parent = wf_of(
+            vec![
+                node("Start", "manualTrigger", json!({ "testData": "[{\"a\":1},{\"a\":2}]" })),
+                node("Call", "executeWorkflow", json!({ "workflowId": child.id, "mode": "each" })),
+            ],
+            vec![conn("Start", 0, "Call", 0)],
+        );
+        let res = run(&state, req(parent), "e".into()).await;
+        assert_eq!(res.status, "success", "{:?}", res.error);
+        assert_eq!(res.last_output, vec![json!({"a": 1, "seen": "yes"}), json!({"a": 2, "seen": "yes"})]);
+        let subs = state.db.list_executions(Some(&child.id), 10).unwrap();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["mode"], "subworkflow");
+
+        // a workflow that calls itself stops at the depth limit
+        let mut selfish = wf_of(vec![node("Called", "workflowTrigger", json!({})), node("Again", "executeWorkflow", json!({}))], vec![conn("Called", 0, "Again", 0)]);
+        let id = selfish.id.clone();
+        selfish.nodes[1].parameters.insert("workflowId".into(), json!(id));
+        state.db.save_workflow(&mut selfish).unwrap();
+        let res = run(&state, RunRequest { workflow: selfish, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
+        assert_eq!(res.status, "error");
+        assert!(res.error.unwrap().contains("nested more than"));
     }
 
     #[tokio::test]
@@ -291,7 +382,7 @@ mod tests {
             nodes: vec![node("Start", "manualTrigger", json!({})), node("Code", "code", json!({"code": "throw \"boom\""}))],
             connections: vec![conn("Start", 0, "Code", 0)],
         };
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0 }, "e".into()).await;
         assert_eq!(res.status, "error");
         assert!(res.error.unwrap().contains("boom"));
     }

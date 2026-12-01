@@ -110,6 +110,43 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "workflowTrigger", "displayName": "When Called by Another Workflow", "group": "trigger", "color": "#ff6d5a",
+                "description": "Starts this workflow when an Execute Workflow node calls it; outputs the items it was given.",
+                "inputs": 0, "outputs": ["main"], "parameters": []
+            }),
+            json!({
+                "type": "switch", "displayName": "Switch", "group": "action", "color": "#506000",
+                "description": "Routes each item to the output of the first rule whose value matches (or every matching rule).",
+                "inputs": 1, "outputs": ["fallback"], "dynamicOutputs": true,
+                "parameters": [
+                    {"name": "value", "label": "Value to test", "kind": "string", "default": "", "placeholder": "{{ $json.status }}"},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "equals",
+                     "options": ["equals","notEquals","contains","notContains","startsWith","endsWith","gt","gte","lt","lte","regex"]},
+                    {"name": "rules", "label": "Rules (name = output, value = compare to)", "kind": "fields", "default": [],
+                     "help": "Each rule adds an output named after it. Values may use expressions."},
+                    {"name": "sendToAll", "label": "Send to every matching rule", "kind": "boolean", "default": false},
+                    {"name": "fallback", "label": "Fallback output for unmatched items", "kind": "boolean", "default": true}
+                ]
+            }),
+            json!({
+                "type": "splitInBatches", "displayName": "Loop Over Items", "group": "action", "color": "#007755",
+                "description": "Sends items through the 'loop' output in batches. Connect the end of the loop back to this node; when every batch is done, all results leave through 'done'.",
+                "inputs": 1, "outputs": ["done", "loop"],
+                "parameters": [
+                    {"name": "batchSize", "label": "Batch size", "kind": "number", "default": 10}
+                ]
+            }),
+            json!({
+                "type": "executeWorkflow", "displayName": "Execute Workflow", "group": "action", "color": "#ff6d5a",
+                "description": "Runs another workflow (it needs a 'When Called by Another Workflow' trigger) and returns its last node's output.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "workflowId", "label": "Workflow", "kind": "workflow", "default": ""},
+                    {"name": "mode", "label": "Run", "kind": "options", "default": "once", "options": ["once","each"],
+                     "help": "once: one call with all items. each: one call per item."}
+                ]
+            }),
+            json!({
                 "type": "noOp", "displayName": "No Operation", "group": "action", "color": "#b0b0b0",
                 "description": "Passes items through unchanged.",
                 "inputs": 1, "outputs": ["main"], "parameters": []
@@ -126,8 +163,34 @@ pub fn is_trigger(node_type: &str) -> bool {
     describe(node_type).map(|d| d["group"] == "trigger").unwrap_or(false)
 }
 
-pub fn output_count(node_type: &str) -> usize {
-    describe(node_type).and_then(|d| d["outputs"].as_array()).map(|a| a.len()).unwrap_or(1)
+/// Output labels of a concrete node (Switch's outputs depend on its rules).
+pub fn node_outputs(node: &Node) -> Vec<String> {
+    if node.node_type == "switch" {
+        let mut v: Vec<String> = node
+            .parameters
+            .get("rules")
+            .and_then(|r| r.as_array())
+            .map(|a| {
+                a.iter()
+                    .enumerate()
+                    .map(|(i, r)| r["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| format!("rule {i}")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fallback = match node.parameters.get("fallback") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => s == "true",
+            _ => true,
+        };
+        if fallback || v.is_empty() {
+            v.push("fallback".into());
+        }
+        return v;
+    }
+    describe(&node.node_type)
+        .and_then(|d| d["outputs"].as_array())
+        .map(|a| a.iter().filter_map(|o| o.as_str().map(String::from)).collect())
+        .unwrap_or_else(|| vec!["main".into()])
 }
 
 // ------------------------------------------------------------------ context
@@ -138,6 +201,10 @@ pub struct NodeCtx<'a> {
     pub execution_id: &'a str,
     pub node_outputs: &'a HashMap<String, Items>,
     pub state: &'a AppState,
+    /// Per-node memory for the length of one execution (Loop Over Items).
+    pub node_state: &'a std::sync::Mutex<HashMap<String, Value>>,
+    /// Sub-workflow nesting depth.
+    pub depth: usize,
 }
 
 impl<'a> NodeCtx<'a> {
@@ -227,7 +294,10 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
             let items = to_items(data);
             Ok(vec![if items.is_empty() { vec![json!({})] } else { items }])
         }
-        "webhook" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
+        "webhook" | "workflowTrigger" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
+        "switch" => exec_switch(ctx, input),
+        "splitInBatches" => exec_split(ctx, input),
+        "executeWorkflow" => exec_subworkflow(ctx, input).await.map(|i| vec![i]),
         "schedule" => Ok(vec![if input.is_empty() {
             vec![json!({ "timestamp": chrono::Local::now().to_rfc3339() })]
         } else {
@@ -359,6 +429,103 @@ fn exec_if(ctx: &NodeCtx, input: Items) -> Result<Vec<Items>> {
         if compare(&op, &a, &b)? { t.push(item) } else { f.push(item) }
     }
     Ok(vec![t, f])
+}
+
+fn exec_switch(ctx: &NodeCtx, input: Items) -> Result<Vec<Items>> {
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let rules = ctx.raw("rules").as_array().cloned().unwrap_or_default();
+    let n_out = node_outputs(ctx.node).len();
+    let has_fallback = n_out > rules.len();
+    let to_all = ctx.param_bool("sendToAll");
+    let mut outs = vec![vec![]; n_out];
+    for (idx, item) in input.into_iter().enumerate() {
+        let v = ctx.param("value", &item, idx)?;
+        let ectx = ExprCtx {
+            item: &item,
+            item_index: idx,
+            node_outputs: ctx.node_outputs,
+            execution_id: ctx.execution_id,
+            workflow_id: &ctx.workflow.id,
+            workflow_name: &ctx.workflow.name,
+        };
+        let mut matched = false;
+        for (j, r) in rules.iter().enumerate() {
+            let rv = expr::resolve_value(&r["value"], &ectx).with_context(|| format!("rule {j}"))?;
+            if compare(&op, &v, &rv)? {
+                outs[j].push(item.clone());
+                matched = true;
+                if !to_all {
+                    break;
+                }
+            }
+        }
+        if !matched && has_fallback {
+            outs[n_out - 1].push(item);
+        }
+    }
+    Ok(outs)
+}
+
+/// Loop Over Items: first call queues the items and emits the first batch on
+/// "loop"; each call coming back round the loop collects results and emits the
+/// next batch, until everything leaves on "done".
+fn exec_split(ctx: &NodeCtx, input: Items) -> Result<Vec<Items>> {
+    let size = ctx.param_f64("batchSize", &json!({}), 0)?.max(1.0) as usize;
+    let mut st = ctx.node_state.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = st.entry(ctx.node.id.clone()).or_insert_with(|| json!({ "active": false }));
+    if entry["active"] != json!(true) {
+        *entry = json!({ "active": true, "queue": input, "done": [] });
+    } else {
+        entry["done"].as_array_mut().unwrap().extend(input);
+    }
+    let queue = entry["queue"].as_array_mut().unwrap();
+    if queue.is_empty() {
+        let done = entry["done"].as_array().cloned().unwrap_or_default();
+        *entry = json!({ "active": false });
+        return Ok(vec![done, vec![]]);
+    }
+    let batch: Items = queue.drain(..size.min(queue.len())).collect();
+    Ok(vec![vec![], batch])
+}
+
+pub const MAX_SUBWORKFLOW_DEPTH: usize = 5;
+
+async fn exec_subworkflow(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let id = expr::value_to_string(&ctx.raw("workflowId"));
+    if id.trim().is_empty() {
+        bail!("choose the workflow to execute");
+    }
+    if ctx.depth >= MAX_SUBWORKFLOW_DEPTH {
+        bail!("sub-workflows nested more than {MAX_SUBWORKFLOW_DEPTH} deep (is a workflow calling itself?)");
+    }
+    let wf = ctx.state.db.get_workflow(&id)?.ok_or_else(|| anyhow!("workflow '{id}' not found"))?;
+    let trigger = wf
+        .nodes
+        .iter()
+        .find(|n| n.node_type == "workflowTrigger" && !n.disabled)
+        .ok_or_else(|| anyhow!("workflow '{}' has no 'When Called by Another Workflow' trigger", wf.name))?
+        .id
+        .clone();
+    let each = expr::value_to_string(&ctx.raw("mode")) == "each";
+    let input = if input.is_empty() { vec![json!({})] } else { input };
+    let batches: Vec<Items> = if each { input.into_iter().map(|i| vec![i]).collect() } else { vec![input] };
+    let actor = format!("workflow '{}' ({})", ctx.workflow.name, ctx.workflow.id);
+    let mut out = vec![];
+    for b in batches {
+        let req = crate::engine::RunRequest {
+            workflow: wf.clone(),
+            mode: "subworkflow".into(),
+            start_node: Some(trigger.clone()),
+            trigger_items: Some(b),
+            depth: ctx.depth + 1,
+        };
+        let res = crate::engine::run_nested(ctx.state, req, &actor).await;
+        if res.status != "success" {
+            bail!("sub-workflow '{}' failed (execution {}): {}", wf.name, res.execution_id, res.error.unwrap_or_default());
+        }
+        out.extend(res.last_output);
+    }
+    Ok(out)
 }
 
 fn exec_merge(ctx: &NodeCtx, a: Items, b: Items) -> Result<Items> {
@@ -533,6 +700,15 @@ mod tests {
         let mut v = json!({"a": 1});
         set_path(&mut v, "b.c.d", json!(2));
         assert_eq!(v, json!({"a": 1, "b": {"c": {"d": 2}}}));
+    }
+
+    #[test]
+    fn switch_outputs_follow_rules() {
+        let mut n = Node { id: "s".into(), name: "S".into(), node_type: "switch".into(), position: [0.0, 0.0], parameters: Map::new(), disabled: false };
+        assert_eq!(node_outputs(&n), vec!["fallback"]);
+        n.parameters.insert("rules".into(), json!([{"name": "urgent", "value": "high"}, {"name": "", "value": "low"}]));
+        n.parameters.insert("fallback".into(), json!(false));
+        assert_eq!(node_outputs(&n), vec!["urgent", "rule 1"]);
     }
 
     #[test]

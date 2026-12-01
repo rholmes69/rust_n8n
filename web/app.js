@@ -47,6 +47,18 @@ const fmtTime = (s) => s ? new Date(s).toLocaleString() : '';
 const pretty = (v) => JSON.stringify(v, null, 2);
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36));
 const typeDesc = (t) => S.nodeTypes.find((d) => d.type === t) || { displayName: t, inputs: 1, outputs: ['main'], parameters: [], color: '#999' };
+/** Output labels of a node — Switch's depend on its rules (mirrors nodes::node_outputs). */
+function nodeOutputs(node) {
+  const d = typeDesc(node.type);
+  if (!d.dynamicOutputs) return d.outputs;
+  const p = node.parameters || {};
+  const rules = Array.isArray(p.rules) ? p.rules : [];
+  const outs = rules.map((r, i) => (r.name || '').trim() || `rule ${i}`);
+  const fb = p.fallback === undefined ? true : (p.fallback === true || p.fallback === 'true');
+  if (fb || !outs.length) outs.push('fallback');
+  return outs;
+}
+const nodeDesc = (node) => ({ ...typeDesc(node.type), outputs: nodeOutputs(node) });
 const statusBadge = (s) => h('span', { class: 'badge ' + s }, s);
 
 // ------------------------------------------------------------------ layout
@@ -148,8 +160,9 @@ const portY = (i, n, H) => ((i + 1) * H) / (n + 1);
 let E = null; // editor state
 
 async function editorPage(id) {
-  const [wf, creds, cpInfo] = await Promise.all([api('GET', '/workflows/' + id), api('GET', '/credentials'), api('GET', '/copilot/settings')]);
+  const [wf, creds, cpInfo, wfs] = await Promise.all([api('GET', '/workflows/' + id), api('GET', '/credentials'), api('GET', '/copilot/settings'), api('GET', '/workflows')]);
   S.creds = creds;
+  S.workflows = wfs;
   S.copilotInfo = cpInfo;
   E = { wf, sel: null, dirty: false, run: null, pan: { x: 40, y: 20 }, zoom: 1, drag: null, outTab: 0, panel: (S.lastPanel || 'node') };
 
@@ -288,7 +301,7 @@ function fitView() {
 }
 
 function portPos(node, kind, idx) {
-  const d = typeDesc(node.type); const H = nodeH(d);
+  const d = nodeDesc(node); const H = nodeH(d);
   const n = kind === 'in' ? d.inputs : d.outputs.length;
   return { x: node.position[0] + (kind === 'in' ? 0 : NODE_W), y: node.position[1] + portY(idx, n, H) };
 }
@@ -316,7 +329,7 @@ function renderCanvas() {
   applyTransform();
   [...E.world.querySelectorAll('.node')].forEach((n) => n.remove());
   for (const node of E.wf.nodes) {
-    const d = typeDesc(node.type); const H = nodeH(d);
+    const d = nodeDesc(node); const H = nodeH(d);
     const run = E.run && E.run[node.id];
     const cls = ['node'];
     if (E.sel && E.sel.kind === 'node' && E.sel.id === node.id) cls.push('sel');
@@ -409,7 +422,14 @@ function bindCanvas() {
 // ---------------------------------------------------- side panel (node parameters + output)
 function paramInput(node, p) {
   const cur = node.parameters[p.name] !== undefined ? node.parameters[p.name] : p.default;
-  const set = (v) => { node.parameters[p.name] = v; setDirty(); };
+  const set = (v) => {
+    node.parameters[p.name] = v; setDirty();
+    if (typeDesc(node.type).dynamicOutputs) {
+      const n = nodeOutputs(node).length;
+      E.wf.connections = E.wf.connections.filter((c) => c.source !== node.id || c.sourceOutput < n);
+      renderCanvas();
+    }
+  };
   switch (p.kind) {
     case 'boolean':
       return h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: !!cur, onchange: (e) => set(e.target.checked) }), p.label);
@@ -418,6 +438,14 @@ function paramInput(node, p) {
         p.options.map((o) => h('option', { value: o, selected: o === cur ? 'selected' : null }, o)));
     case 'json': case 'code':
       return h('textarea', { spellcheck: 'false', rows: p.kind === 'code' ? 12 : 5, value: typeof cur === 'string' ? cur : pretty(cur), oninput: (e) => set(e.target.value) });
+    case 'workflow': {
+      const others = (S.workflows || []).filter((w) => w.id !== E.wf.id);
+      return h('div', {},
+        h('select', { onchange: (e) => { set(e.target.value); renderSide(); } },
+          h('option', { value: '' }, '— choose a workflow —'),
+          others.map((w) => h('option', { value: w.id, selected: w.id === cur ? 'selected' : null }, w.name))),
+        cur ? h('button', { class: 'small', style: { marginTop: '6px' }, onclick: () => { location.hash = '#/workflow/' + cur; } }, 'Open that workflow') : null);
+    }
     case 'credential': {
       const opts = S.creds.filter((c) => !p.credentialType || c.type === p.credentialType);
       return h('select', { onchange: (e) => set(e.target.value) },
@@ -467,7 +495,7 @@ function renderNodeSide() {
   }
   const node = E.wf.nodes.find((n) => n.id === E.sel.id);
   if (!node) return;
-  const d = typeDesc(node.type);
+  const d = nodeDesc(node);
   const nameInput = h('input', { value: node.name });
   nameInput.addEventListener('change', () => {
     const v = nameInput.value.trim();

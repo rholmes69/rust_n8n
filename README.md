@@ -15,8 +15,8 @@ cron scheduler and a drag-and-drop browser editor.
 | Area | What you get |
 |---|---|
 | Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
-| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time) |
-| Actions | HTTP Request, Edit Fields (Set), If, Merge, Code (sandboxed **Rhai** script), Wait, No-op |
+| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time), When Called by Another Workflow |
+| Actions | HTTP Request, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
 | ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
 | Storage | Embedded SQLite (WAL) — nothing else to install |
@@ -109,6 +109,10 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | Merge | Two inputs. `append` or `combineByPosition`. |
 | Code (Rhai) | Runs a [Rhai](https://rhai.rs/book/) script once with `items` (array of maps); return an array. Sandboxed: no file/network access, operation & size limits, `print` output discarded. |
 | Wait | Sleep 0–3600 s. |
+| Switch | Routes each item by rules: every rule (name → value) becomes an output; first match wins unless *Send to every matching rule*; unmatched items go to *fallback*. |
+| Loop Over Items | Splits items into batches on its **loop** output; connect the end of the loop back into it. When all batches are processed, the collected results leave on **done**. |
+| Execute Workflow | Calls another workflow that starts with **When Called by Another Workflow**, once with all items or once per item, and returns its last node's output. Sub-runs are recorded as `subworkflow` executions; nesting is limited to 5 levels. |
+| When Called by Another Workflow | Trigger for sub-workflows: outputs the items passed in by Execute Workflow. |
 | No Operation | Pass-through. |
 
 Any node can be **disabled** (it passes its input through).
@@ -277,7 +281,7 @@ The editor builds the parameter form from the description automatically.
 ## Roadmap
 
 Ideas for next steps: more integrations (SMTP/email, Slack/Teams, SQL databases, SFTP, FHIR/HL7),
-Switch / Loop / Split-in-batches nodes, error workflows, retry-on-fail, pinned test data,
+error workflows, retry-on-fail, pinned test data,
 workflow versioning, SSO (OIDC/SAML), API keys, queue mode with multiple workers.
 
 ## License
