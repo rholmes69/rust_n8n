@@ -79,6 +79,7 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for client IPs in the audit log |
 | `N8R_OLLAMA_URL` | `http://127.0.0.1:11434` | Default Ollama URL for the Copilot |
 | `N8R_COPILOT_API_KEY` / `OPENROUTER_API_KEY` | — | Copilot cloud API key (overrides the stored one) |
+| `N8R_METRICS_TOKEN` | — | Enables `/metrics` for Prometheus (bearer token, 16+ chars) |
 | `N8R_VAR_<KEY>` | — | Sets/overrides the variable `$vars.<KEY>` |
 | `RUST_LOG` | `info` | Log level |
 
@@ -133,6 +134,20 @@ Any node can be **disabled** (it passes its input through).
 * **Variables** (`$vars`): the Variables page holds instance-wide values such as base URLs —
   `{{ $vars.API_BASE }}/patients`. A server environment variable `N8R_VAR_<KEY>` overrides the stored value, so
   the same workflow works unchanged on test and production servers. Don't store secrets here (use Credentials).
+
+### Version history and monitoring
+
+* **🕘 History** (tab in the editor's side panel): every save that changes a workflow stores a version with
+  author and time (newest 200 kept). Click a version to see what changed since the one before *and* compared
+  with the editor now — nodes added/removed, parameter before/after values, connections, settings. **Restore**
+  writes that version back as a new version (nothing is deleted) and is audited.
+* **Dashboard**: executions, failure rate, average duration and runs in progress for the last 24 h / 7 / 30
+  days; executions per hour/day (succeeded vs failed); failing workflows with their last error; slowest nodes;
+  next scheduled runs. Node timings are kept as names and numbers only — no item data.
+* **Prometheus** `/metrics` (off by default): set `N8R_METRICS_TOKEN` (16+ characters) and scrape with
+  `Authorization: Bearer <token>`. Exposes `n8r_executions_total{status,mode}`,
+  `n8r_execution_duration_seconds` (histogram), `n8r_node_failures_total{type}`,
+  `n8r_webhook_auth_failures_total`, `n8r_workflows_active`, `n8r_executions_running`, `n8r_execution_slots_free`.
 
 ### ✨ AI Copilot
 
@@ -278,6 +293,7 @@ src/
   nodes.rs      node definitions (UI schema) and implementations
   expr.rs       {{ expression }} resolver (fast path + sandboxed Rhai)
   scheduler.rs  cron triggers, retention/housekeeping
+  metrics.rs    Prometheus counters for /metrics
   copilot.rs    AI Copilot: model loop (Ollama / OpenAI-compatible), workflow-editing tools, redaction
   db.rs         SQLite schema & queries
   crypto.rs     AES-GCM vault, Argon2 passwords, tokens
@@ -298,7 +314,7 @@ The editor builds the parameter form from the description automatically.
 ## Roadmap
 
 Ideas for next steps: more integrations (SMTP/email, Slack/Teams, SQL databases, SFTP, FHIR/HL7),
-workflow versioning, SSO (OIDC/SAML), API keys, queue mode with multiple workers.
+SSO (OIDC/SAML), API keys, queue mode with multiple workers.
 
 ## License
 

@@ -137,6 +137,10 @@ pub fn router(state: S) -> Router {
         .route("/workflows/{id}", get(get_workflow).put(update_workflow).delete(delete_workflow))
         .route("/workflows/{id}/activate", post(activate_workflow))
         .route("/workflows/{id}/run", post(run_workflow))
+        .route("/workflows/{id}/versions", get(list_versions))
+        .route("/workflows/{id}/versions/{version}", get(get_version))
+        .route("/workflows/{id}/versions/{version}/restore", post(restore_version))
+        .route("/stats", get(stats))
         .route("/workflows/{id}/pins", get(list_pins))
         .route("/workflows/{id}/pins/{node_id}", axum::routing::put(set_pin).delete(delete_pin))
         .route("/variables", get(list_variables))
@@ -156,6 +160,7 @@ pub fn router(state: S) -> Router {
     Router::new()
         .nest("/api", api)
         .route("/webhook/{*path}", any(webhook))
+        .route("/metrics", get(metrics))
         .route("/", get(|| async { static_file("index.html") }))
         .route("/app.js", get(|| async { static_file("app.js") }))
         .route("/style.css", get(|| async { static_file("style.css") }))
@@ -451,6 +456,7 @@ async fn create_workflow(State(st): State<S>, auth: AuthUser, Json(mut wf): Json
     wf.validate().map_err(bad)?;
     validate_settings(&st, &wf)?;
     st.db.save_workflow(&mut wf)?;
+    st.db.add_version(&wf, &auth.user.email, "created")?;
     st.audit(&auth.user.email, "workflow.create", &wf.id, &wf.name, auth.ip.as_deref());
     Ok(Json(wf))
 }
@@ -466,8 +472,9 @@ async fn update_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<Str
         validate_activation(&st, &wf)?;
     }
     st.db.save_workflow(&mut wf)?;
+    let v = st.db.add_version(&wf, &auth.user.email, "")?;
     scheduler::sync(st.clone(), &wf);
-    st.audit(&auth.user.email, "workflow.update", &wf.id, &format!("{} ({} nodes)", wf.name, wf.nodes.len()), auth.ip.as_deref());
+    st.audit(&auth.user.email, "workflow.update", &wf.id, &format!("{} ({} nodes) v{v}", wf.name, wf.nodes.len()), auth.ip.as_deref());
     Ok(Json(wf))
 }
 
@@ -477,6 +484,7 @@ async fn delete_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<Str
     }
     scheduler::remove(&st, &id);
     st.db.delete_pins_for(&id)?;
+    st.db.delete_versions_for(&id)?;
     st.audit(&auth.user.email, "workflow.delete", &id, "", auth.ip.as_deref());
     Ok(Json(json!({"ok": true})))
 }
@@ -517,6 +525,79 @@ async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
     let actor = format!("{} ({})", auth.user.email, auth.ip.unwrap_or_default());
     let res = engine::run_and_record(&st, run, &actor).await;
     Ok(Json(json!(res)))
+}
+
+// ------------------------------------------------------------------ versions
+
+async fn list_versions(State(st): State<S>, _auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    let wf = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    let mut list = st.db.list_versions(&id)?;
+    if list.is_empty() {
+        // Workflows saved before version history existed: start the history now.
+        st.db.add_version(&wf, "system", "first recorded version")?;
+        list = st.db.list_versions(&id)?;
+    }
+    Ok(Json(json!(list)))
+}
+
+async fn get_version(State(st): State<S>, _auth: AuthUser, Path((id, version)): Path<(String, i64)>) -> R<Json<Value>> {
+    Ok(Json(st.db.get_version(&id, version)?.ok_or_else(not_found)?))
+}
+
+async fn restore_version(State(st): State<S>, auth: AuthUser, Path((id, version)): Path<(String, i64)>) -> R<Json<Workflow>> {
+    let mut wf = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    let v = st.db.get_version(&id, version)?.ok_or_else(not_found)?;
+    wf.name = v["name"].as_str().unwrap_or(&wf.name).to_string();
+    wf.nodes = serde_json::from_value(v["nodes"].clone()).map_err(anyhow::Error::from)?;
+    wf.connections = serde_json::from_value(v["connections"].clone()).map_err(anyhow::Error::from)?;
+    wf.settings = serde_json::from_value(v["settings"].clone()).unwrap_or_default();
+    wf.validate().map_err(bad)?;
+    if wf.active {
+        validate_activation(&st, &wf)?;
+    }
+    st.db.save_workflow(&mut wf)?;
+    let nv = st.db.add_version(&wf, &auth.user.email, &format!("restored from v{version}"))?;
+    scheduler::sync(st.clone(), &wf);
+    st.audit(&auth.user.email, "workflow.restore", &id, &format!("v{version} -> v{nv}"), auth.ip.as_deref());
+    Ok(Json(wf))
+}
+
+// ------------------------------------------------------------------ monitoring
+
+#[derive(Deserialize)]
+struct StatsQuery {
+    hours: Option<i64>,
+}
+
+async fn stats(State(st): State<S>, _auth: AuthUser, Query(q): Query<StatsQuery>) -> R<Json<Value>> {
+    let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
+    let since = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+    let mut v = st.db.stats(&since)?;
+    let wfs = st.db.list_workflows()?;
+    v["hours"] = json!(hours);
+    v["workflows"] = json!({ "total": wfs.len(), "active": wfs.iter().filter(|w| w.active).count() });
+    v["upcoming"] = json!(scheduler::upcoming(&st, 10));
+    Ok(Json(v))
+}
+
+/// Prometheus scrape endpoint. Off unless N8R_METRICS_TOKEN is set; requires `Authorization: Bearer <token>`.
+async fn metrics(State(st): State<S>, headers: HeaderMap) -> Response {
+    let Some(expected) = st.config.metrics_token.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let got = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    if !crypto::constant_time_eq(expected.as_bytes(), got.trim().as_bytes()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let wfs = st.db.list_workflows().unwrap_or_default();
+    let running = st.db.count_running().unwrap_or(0);
+    let body = st.metrics.render(&[
+        ("n8r_workflows_total", "Saved workflows.", wfs.len() as f64),
+        ("n8r_workflows_active", "Active workflows.", wfs.iter().filter(|w| w.active).count() as f64),
+        ("n8r_executions_running", "Executions in progress.", running as f64),
+        ("n8r_execution_slots_free", "Free execution slots (N8R_MAX_CONCURRENT).", st.exec_limit.available_permits() as f64),
+    ]);
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
 // ------------------------------------------------------------------ pinned data
@@ -826,6 +907,7 @@ async fn webhook(
         };
         if !ok {
             st.audit("webhook", "webhook.auth_failed", &wf.id, &format!("path={path}"), ip.as_deref());
+            st.metrics.webhook_auth_failure();
             return ApiError(StatusCode::UNAUTHORIZED, "unauthorized".into()).into_response();
         }
     }

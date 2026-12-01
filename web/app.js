@@ -7,7 +7,7 @@ const $app = document.getElementById('app');
 const S = { me: null, nodeTypes: [], credTypes: [], creds: [] };
 
 function h(tag, props, ...kids) {
-  const el = tag === 'svg' || tag === 'path' || tag === 'text' || tag === 'g'
+  const el = tag === 'svg' || tag === 'path' || tag === 'text' || tag === 'g' || tag === 'rect'
     ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
     if (v === undefined || v === null || v === false) continue;
@@ -68,6 +68,7 @@ function shell(active, ...content) {
     h('div', { class: 'topbar' },
       h('span', { class: 'brand' }, 'n8r'),
       h('nav', {},
+        link('#/dashboard', 'Dashboard', 'dashboard'),
         link('#/workflows', 'Workflows', 'workflows'),
         link('#/executions', 'Executions', 'executions'),
         link('#/credentials', 'Credentials', 'credentials'),
@@ -478,8 +479,10 @@ function paramInput(node, p) {
 function renderSide() {
   const tab = (key, label) => h('button', { class: 'small' + (E.panel === key ? ' on' : ''), onclick: () => { E.panel = key; S.lastPanel = key; renderSide(); } }, label);
   E.sideBody = h('div', {});
-  E.side.replaceChildren(h('div', { class: 'tabs side-tabs' }, tab('node', E.sel && E.sel.kind === 'node' ? 'Node' : 'Workflow'), tab('copilot', '✨ Copilot')), E.sideBody);
-  if (E.panel === 'copilot') renderCopilot(); else renderNodeSide();
+  E.side.replaceChildren(h('div', { class: 'tabs side-tabs' }, tab('node', E.sel && E.sel.kind === 'node' ? 'Node' : 'Workflow'), tab('copilot', '✨ Copilot'), tab('history', '🕘 History')), E.sideBody);
+  if (E.panel === 'copilot') renderCopilot();
+  else if (E.panel === 'history') renderHistory();
+  else renderNodeSide();
 }
 
 function nodeSettingsBox(node) {
@@ -586,6 +589,169 @@ function renderNodeSide() {
   }
   parts.push(h('div', { style: { marginTop: '16px' } }, h('button', { class: 'danger', onclick: removeSelection }, 'Delete node')));
   side.replaceChildren(...parts);
+}
+
+// ------------------------------------------------------------------ version history
+/** What changed from version `a` to version `b` (each {name, nodes, connections, settings}). */
+function diffWorkflows(a, b) {
+  const out = [];
+  if (a.name !== b.name) out.push({ kind: 'mod', text: `Renamed "${a.name}" → "${b.name}"` });
+  const an = new Map(a.nodes.map((n) => [n.id, n])), bn = new Map(b.nodes.map((n) => [n.id, n]));
+  const nameOf = (id) => (bn.get(id) || an.get(id) || { name: '?' }).name;
+  for (const [id, n] of bn) if (!an.has(id)) out.push({ kind: 'add', text: `Added node "${n.name}" (${typeDesc(n.type).displayName})` });
+  for (const [id, n] of an) if (!bn.has(id)) out.push({ kind: 'del', text: `Removed node "${n.name}"` });
+  for (const [id, nb] of bn) {
+    const na = an.get(id); if (!na) continue;
+    if (na.name !== nb.name) out.push({ kind: 'mod', text: `Renamed node "${na.name}" → "${nb.name}"` });
+    if (!!na.disabled !== !!nb.disabled) out.push({ kind: 'mod', text: `"${nb.name}" ${nb.disabled ? 'disabled' : 'enabled'}` });
+    const keys = new Set([...Object.keys(na.parameters || {}), ...Object.keys(nb.parameters || {})]);
+    for (const k of keys) {
+      const x = JSON.stringify((na.parameters || {})[k]), y = JSON.stringify((nb.parameters || {})[k]);
+      if (x !== y) out.push({ kind: 'mod', text: `"${nb.name}" · ${k}`, before: x, after: y });
+    }
+    if (JSON.stringify(na.settings || {}) !== JSON.stringify(nb.settings || {})) out.push({ kind: 'mod', text: `"${nb.name}" · settings`, before: JSON.stringify(na.settings || {}), after: JSON.stringify(nb.settings || {}) });
+    if (JSON.stringify(na.position) !== JSON.stringify(nb.position)) out.push({ kind: 'move', text: `Moved "${nb.name}"` });
+  }
+  const ck = (c) => `${c.source}|${c.sourceOutput}|${c.target}|${c.targetInput}`;
+  const ac = new Set(a.connections.map(ck)), bc = new Set(b.connections.map(ck));
+  for (const c of b.connections) if (!ac.has(ck(c))) out.push({ kind: 'add', text: `Connected "${nameOf(c.source)}" → "${nameOf(c.target)}"` });
+  for (const c of a.connections) if (!bc.has(ck(c))) out.push({ kind: 'del', text: `Disconnected "${nameOf(c.source)}" → "${nameOf(c.target)}"` });
+  if (JSON.stringify(a.settings || {}) !== JSON.stringify(b.settings || {})) out.push({ kind: 'mod', text: 'Workflow settings changed' });
+  return out;
+}
+
+function diffView(changes) {
+  if (!changes.length) return h('div', { class: 'help' }, 'No differences.');
+  const moves = changes.filter((c) => c.kind === 'move').length;
+  return h('div', { class: 'diff' },
+    changes.filter((c) => c.kind !== 'move').map((c) => h('div', { class: 'diff-' + c.kind },
+      { add: '+ ', del: '− ', mod: '~ ' }[c.kind] + c.text,
+      c.before !== undefined ? h('div', { class: 'diff-vals' }, h('div', { class: 'diff-before' }, c.before ?? '(unset)'), h('div', { class: 'diff-after' }, c.after ?? '(unset)')) : null)),
+    moves ? h('div', { class: 'help' }, `${moves} node(s) moved on the canvas`) : null);
+}
+
+async function renderHistory() {
+  const body = E.sideBody;
+  body.replaceChildren(h('div', { class: 'help' }, 'Loading history…'));
+  let list;
+  try { list = await api('GET', `/workflows/${E.wf.id}/versions`); } catch (e) { body.replaceChildren(h('div', { class: 'cp-error' }, e.message)); return; }
+  const detail = h('div', {});
+  const show = async (v) => {
+    const ver = await api('GET', `/workflows/${E.wf.id}/versions/${v.version}`);
+    const prev = list.find((x) => x.version < v.version);
+    const prevVer = prev ? await api('GET', `/workflows/${E.wf.id}/versions/${prev.version}`) : null;
+    detail.replaceChildren(h('div', { class: 'card' },
+      h('b', {}, `Version ${v.version}`), h('div', { class: 'help' }, `${v.author} · ${fmtTime(v.createdAt)}${v.note ? ' · ' + v.note : ''}`),
+      h('h4', {}, prevVer ? `Changes from v${prevVer.version}` : 'First version'),
+      prevVer ? diffView(diffWorkflows(prevVer, ver)) : h('div', { class: 'help' }, `${ver.nodes.length} nodes`),
+      h('h4', {}, 'Compared with the editor now'),
+      diffView(diffWorkflows(ver, wfPayload())),
+      h('div', { class: 'row', style: { marginTop: '10px' } },
+        h('button', { class: 'primary', onclick: async () => {
+          if (!confirm(`Restore version ${v.version}?${E.dirty ? ' Your unsaved changes will be lost.' : ''} (This creates a new version; nothing is deleted.)`)) return;
+          try {
+            await api('POST', `/workflows/${E.wf.id}/versions/${v.version}/restore`);
+            E.dirty = false; toast(`Restored version ${v.version}`); route();
+          } catch (e) { toast(e.message, true); }
+        } }, 'Restore this version'))));
+  };
+  body.replaceChildren(
+    h('div', { class: 'help', style: { marginBottom: '8px' } }, 'Every save that changes the workflow creates a version. Click one to see what changed.'),
+    h('div', { class: 'versions' }, list.map((v, i) => h('div', { class: 'version', onclick: (e) => { body.querySelectorAll('.version').forEach((x) => x.classList.remove('on')); e.currentTarget.classList.add('on'); show(v); } },
+      h('b', {}, `v${v.version}`), i === 0 ? h('span', { class: 'badge on', style: { marginLeft: '6px' } }, 'latest') : null,
+      h('div', { class: 'help' }, `${v.author} · ${fmtTime(v.createdAt)}`),
+      v.note ? h('div', { class: 'help' }, v.note) : null))),
+    detail);
+}
+
+// ------------------------------------------------------------------ dashboard
+const STATUS = { good: '#0aac23', critical: '#dc3c3d' };
+
+function statTile(label, value, sub) {
+  return h('div', { class: 'stat' }, h('div', { class: 'stat-label' }, label), h('div', { class: 'stat-value' }, value), sub ? h('div', { class: 'help' }, sub) : null);
+}
+
+/** Stacked success/error bars per time bucket, with a hover tooltip. */
+function runsChart(buckets) {
+  const W = 900, H = 220, P = { l: 36, r: 8, t: 10, b: 26 };
+  const max = Math.max(1, ...buckets.map((b) => b.success + b.error));
+  const step = Math.pow(10, Math.floor(Math.log10(max))); const top = Math.ceil(max / step) * step;
+  const iw = W - P.l - P.r, ih = H - P.t - P.b, bw = iw / buckets.length, barW = Math.max(2, Math.min(28, bw - 4));
+  const y = (v) => P.t + ih - (v / top) * ih;
+  const svg = h('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chart', role: 'img', 'aria-label': 'Executions over time, successes and failures' });
+  for (const t of [0, top / 2, top]) {
+    svg.append(h('path', { d: `M${P.l},${y(t)}H${W - P.r}`, stroke: t === 0 ? '#c2c2c2' : '#e7e7e7', 'stroke-width': 1 }));
+    svg.append(h('text', { x: P.l - 6, y: y(t) + 4, 'text-anchor': 'end', class: 'axis' }, String(Math.round(t))));
+  }
+  const tip = h('div', { class: 'chart-tip hidden' });
+  const bar = (x, y0, y1, color, round) => {
+    const hgt = Math.max(0, y0 - y1); if (hgt <= 0) return null;
+    const r = round ? Math.min(4, hgt, barW / 2) : 0;
+    return h('path', { fill: color, d: `M${x},${y0}V${y1 + r}${r ? `Q${x},${y1} ${x + r},${y1}` : ''}H${x + barW - r}${r ? `Q${x + barW},${y1} ${x + barW},${y1 + r}` : ''}V${y0}Z` });
+  };
+  buckets.forEach((b, i) => {
+    const x = P.l + i * bw + (bw - barW) / 2;
+    const g = h('g', {});
+    const ys = y(b.success), ye = y(b.success + b.error);
+    const okBar = bar(x, y(0), ys, STATUS.good, b.error === 0);
+    if (okBar) g.append(okBar);
+    const errBar = bar(x, b.success ? ys - 2 : y(0), ye - (b.success ? 2 : 0), STATUS.critical, true);
+    if (errBar && b.error) g.append(errBar);
+    g.append(h('rect', { x: P.l + i * bw, y: P.t, width: bw, height: ih, fill: 'transparent',
+      onmousemove: (e) => { tip.replaceChildren(h('b', {}, b.label), h('div', {}, `✓ ${b.success} succeeded`), h('div', {}, `✕ ${b.error} failed`)); tip.classList.remove('hidden'); tip.style.left = (e.offsetX + 12) + 'px'; tip.style.top = (e.offsetY - 10) + 'px'; },
+      onmouseleave: () => tip.classList.add('hidden') }));
+    svg.append(g);
+    const every = Math.ceil(buckets.length / 8);
+    if (i % every === 0) svg.append(h('text', { x: P.l + i * bw + bw / 2, y: H - 8, 'text-anchor': 'middle', class: 'axis' }, b.tick));
+  });
+  return h('div', { class: 'chart-wrap' },
+    h('div', { class: 'legend' }, h('span', {}, h('i', { style: { background: STATUS.good } }), '✓ Succeeded'), h('span', {}, h('i', { style: { background: STATUS.critical } }), '✕ Failed')),
+    svg, tip);
+}
+
+async function dashboardPage(params) {
+  const hours = Number(params.get('hours') || 24);
+  const d = await api('GET', '/stats?hours=' + hours);
+  // bucket: hourly for ≤ 48 h, daily beyond
+  const daily = hours > 48;
+  const now = new Date(); const buckets = []; const index = {};
+  const n = daily ? Math.ceil(hours / 24) : hours;
+  for (let i = n - 1; i >= 0; i--) {
+    const t = new Date(now); if (daily) { t.setHours(0, 0, 0, 0); t.setDate(t.getDate() - i); } else { t.setMinutes(0, 0, 0); t.setHours(t.getHours() - i); }
+    const key = daily ? t.toDateString() : t.toISOString().slice(0, 13);
+    const b = { success: 0, error: 0, tick: daily ? t.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : t.toLocaleTimeString(undefined, { hour: 'numeric' }),
+      label: daily ? t.toLocaleDateString() : t.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric' }) };
+    buckets.push(b); index[key] = b;
+  }
+  for (const r of d.byHour) {
+    const t = new Date(r.hour); const key = daily ? new Date(t.getFullYear(), t.getMonth(), t.getDate()).toDateString() : t.toISOString().slice(0, 13);
+    const b = index[key]; if (b) { b.success += r.success; b.error += r.error; }
+  }
+  const T = d.totals;
+  const range = (hh, label) => h('button', { class: 'small' + (hh === hours ? ' on' : ''), onclick: () => { location.hash = '#/dashboard?hours=' + hh; } }, label);
+  shell('dashboard', h('div', { class: 'page' },
+    h('h1', {}, 'Dashboard', h('span', { class: 'spacer' }), h('div', { class: 'tabs' }, range(24, 'Last 24 h'), range(168, '7 days'), range(720, '30 days')),
+      h('button', { class: 'small', onclick: route }, 'Refresh')),
+    h('div', { class: 'stats' },
+      statTile('Executions', String(T.total), `${d.workflows.active} active of ${d.workflows.total} workflows`),
+      statTile('Failure rate', (T.failureRate * 100).toFixed(1) + '%', `✕ ${T.error} failed · ✓ ${T.success} succeeded`),
+      statTile('Average duration', T.avgMs == null ? '—' : (T.avgMs < 1000 ? T.avgMs + ' ms' : (T.avgMs / 1000).toFixed(1) + ' s')),
+      statTile('Running now', String(T.running), 'By trigger: ' + (d.byMode.map((m) => `${m.mode} ${m.count}`).join(' · ') || '—'))),
+    h('div', { class: 'card' }, h('h3', { style: { marginTop: 0 } }, daily ? 'Executions per day' : 'Executions per hour'), runsChart(buckets)),
+    h('div', { class: 'grid2' },
+      h('div', { class: 'card' }, h('h3', { style: { marginTop: 0 } }, 'Failing workflows'),
+        d.topFailing.length ? h('table', {}, h('tr', {}, h('th', {}, 'Workflow'), h('th', {}, 'Failures'), h('th', {}, 'Last error')),
+          d.topFailing.map((f) => h('tr', { class: 'click', onclick: () => { location.hash = '#/executions?workflowId=' + f.workflowId; } },
+            h('td', {}, f.workflowName), h('td', {}, String(f.errors)), h('td', {}, (f.lastError || '').slice(0, 80))))) : h('div', { class: 'help' }, 'No failures in this period. ✓')),
+      h('div', { class: 'card' }, h('h3', { style: { marginTop: 0 } }, 'Slowest nodes (average)'),
+        d.slowestNodes.length ? h('table', {}, h('tr', {}, h('th', {}, 'Node'), h('th', {}, 'Workflow'), h('th', {}, 'Avg'), h('th', {}, 'Max'), h('th', {}, 'Runs')),
+          d.slowestNodes.map((s) => h('tr', { class: 'click', onclick: () => { location.hash = '#/workflow/' + s.workflowId; } },
+            h('td', {}, s.node, s.failures ? h('span', { class: 'badge error', style: { marginLeft: '6px' } }, `✕ ${s.failures}`) : null), h('td', {}, s.workflowName),
+            h('td', {}, s.avgMs + ' ms'), h('td', {}, s.maxMs + ' ms'), h('td', {}, String(s.runs))))) : h('div', { class: 'help' }, 'No runs yet.'))),
+    h('div', { class: 'card' }, h('h3', { style: { marginTop: 0 } }, 'Next scheduled runs'),
+      d.upcoming.length ? h('table', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'Workflow'), h('th', {}, 'Trigger'), h('th', {}, 'Cron')),
+        d.upcoming.map((u) => h('tr', { class: 'click', onclick: () => { location.hash = '#/workflow/' + u.workflowId; } },
+          h('td', {}, fmtTime(u.next)), h('td', {}, u.workflowName), h('td', {}, u.node), h('td', {}, h('code', {}, u.cron))))) : h('div', { class: 'help' }, 'No active schedules.'))));
 }
 
 // ------------------------------------------------------------------ AI Copilot (chat that edits the workflow)
@@ -1021,6 +1187,7 @@ async function route() {
     if (path === '/executions') return await executionsPage(params);
     if (path === '/credentials') return await credentialsPage();
     if (path === '/variables') return await variablesPage();
+    if (path === '/dashboard') return await dashboardPage(params);
     if (path === '/settings') return await settingsPage();
     return await workflowsPage();
   } catch (e) { toast(e.message, true); }

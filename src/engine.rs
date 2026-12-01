@@ -351,6 +351,8 @@ async fn record(state: &AppState, req: RunRequest, actor: &str) -> RunResult {
     let wf_id = req.workflow.id.clone();
     let wf_name = req.workflow.name.clone();
     let mode = req.mode.clone();
+    let types: HashMap<String, String> = req.workflow.nodes.iter().map(|n| (n.id.clone(), n.node_type.clone())).collect();
+    let t0 = std::time::Instant::now();
     let _ = state.db.insert_execution_start(&execution_id, &wf_id, &wf_name, &mode);
     state.audit(actor, "execution.start", &wf_id, &format!("mode={mode} execution={execution_id}"), None);
 
@@ -371,6 +373,23 @@ async fn record(state: &AppState, req: RunRequest, actor: &str) -> RunResult {
         tracing::error!("failed to record execution {execution_id}: {e}");
     }
     state.audit(actor, "execution.finish", &wf_id, &format!("execution={execution_id} status={}", result.status), None);
+
+    // Dashboard/metrics: timings and counts only, never item data.
+    state.metrics.execution(&result.status, &mode, t0.elapsed().as_secs_f64());
+    let rows: Vec<(String, String, i64, i64, bool, String)> = result
+        .node_runs
+        .iter()
+        .map(|r| {
+            let t = types.get(&r.node_id).cloned().unwrap_or_default();
+            if r.error.is_some() {
+                state.metrics.node_failure(&t);
+            }
+            (r.node_name.clone(), t, r.duration_ms as i64, r.outputs.iter().map(|o| o.len() as i64).sum(), r.error.is_some(), r.started_at.clone())
+        })
+        .collect();
+    if let Err(e) = state.db.insert_node_stats(&execution_id, &wf_id, &rows) {
+        tracing::warn!("could not store node stats: {e}");
+    }
     result
 }
 

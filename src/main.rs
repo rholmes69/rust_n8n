@@ -6,6 +6,7 @@ mod crypto;
 mod db;
 mod engine;
 mod expr;
+mod metrics;
 mod models;
 mod nodes;
 mod scheduler;
@@ -30,6 +31,8 @@ pub struct Config {
     pub max_concurrent: usize,
     pub secure_cookie: bool,
     pub trust_proxy: bool,
+    /// Bearer token required by /metrics; the endpoint is off when unset.
+    pub metrics_token: Option<String>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -52,6 +55,7 @@ impl Config {
             max_concurrent: env_or("N8R_MAX_CONCURRENT", "10").parse().context("N8R_MAX_CONCURRENT")?,
             secure_cookie: env_or("N8R_SECURE_COOKIE", "false") == "true",
             trust_proxy: env_or("N8R_TRUST_PROXY", "false") == "true",
+            metrics_token: std::env::var("N8R_METRICS_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| t.len() >= 16),
         })
     }
 }
@@ -64,6 +68,7 @@ pub struct AppState {
     pub exec_limit: tokio::sync::Semaphore,
     pub schedules: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     pub login_failures: Mutex<HashMap<String, (u32, Instant)>>,
+    pub metrics: metrics::Metrics,
 }
 
 impl AppState {
@@ -96,6 +101,7 @@ impl AppState {
             http,
             schedules: Mutex::new(HashMap::new()),
             login_failures: Mutex::new(HashMap::new()),
+            metrics: metrics::Metrics::default(),
         })
     }
 }
@@ -165,6 +171,7 @@ pub fn test_state() -> AppState {
         max_concurrent: 4,
         secure_cookie: false,
         trust_proxy: false,
+        metrics_token: None,
     };
     AppState::build(config, db::Db::open_in_memory().unwrap()).unwrap()
 }
