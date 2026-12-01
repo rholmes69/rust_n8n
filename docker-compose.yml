@@ -1,0 +1,24 @@
+services:
+  n8r:
+    build: .
+    image: n8r:latest
+    container_name: n8r
+    restart: unless-stopped
+    # Published on localhost only. Put an HTTPS reverse proxy in front before
+    # exposing it to the network (and set N8R_SECURE_COOKIE=true).
+    ports:
+      - "127.0.0.1:5678:5678"
+    env_file: .env
+    environment:
+      TZ: America/Chicago
+    volumes:
+      - n8r_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  n8r_data:

@@ -1,0 +1,652 @@
+// n8r editor — dependency-free single-page app.
+// All user/workflow data is rendered with textContent (never innerHTML) to avoid XSS.
+'use strict';
+
+// ------------------------------------------------------------------ helpers
+const $app = document.getElementById('app');
+const S = { me: null, nodeTypes: [], credTypes: [], creds: [] };
+
+function h(tag, props, ...kids) {
+  const el = tag === 'svg' || tag === 'path' || tag === 'text' || tag === 'g'
+    ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+    else if (k === 'value' || k === 'checked') el[k] = v;
+    else if (k === 'class') el.setAttribute('class', v);
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+function toast(msg, isErr) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'toast' + (isErr ? ' error' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.add('hidden'), isErr ? 6000 : 2500);
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: { 'x-n8r-csrf': '1' }, credentials: 'same-origin' };
+  if (body !== undefined) { opts.headers['content-type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const r = await fetch('/api' + path, opts);
+  let data = null;
+  try { data = await r.json(); } catch (_) { /* empty */ }
+  if (r.status === 401 && !path.startsWith('/auth/login')) { S.me = null; location.hash = '#/login'; throw new Error('Please sign in'); }
+  if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
+  return data;
+}
+
+const fmtTime = (s) => s ? new Date(s).toLocaleString() : '';
+const pretty = (v) => JSON.stringify(v, null, 2);
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36));
+const typeDesc = (t) => S.nodeTypes.find((d) => d.type === t) || { displayName: t, inputs: 1, outputs: ['main'], parameters: [], color: '#999' };
+const statusBadge = (s) => h('span', { class: 'badge ' + s }, s);
+
+// ------------------------------------------------------------------ layout
+function shell(active, ...content) {
+  const link = (href, label, key) => h('a', { href, class: active === key ? 'active' : '' }, label);
+  $app.replaceChildren(
+    h('div', { class: 'topbar' },
+      h('span', { class: 'brand' }, 'n8r'),
+      h('nav', {},
+        link('#/workflows', 'Workflows', 'workflows'),
+        link('#/executions', 'Executions', 'executions'),
+        link('#/credentials', 'Credentials', 'credentials'),
+        link('#/settings', S.me && S.me.role === 'admin' ? 'Settings & Audit' : 'Settings', 'settings')),
+      h('span', { class: 'spacer' }),
+      h('span', { class: 'user' }, S.me ? `${S.me.email} (${S.me.role})` : ''),
+      h('button', { class: 'small', onclick: logout }, 'Sign out')),
+    ...content);
+}
+
+async function logout() {
+  try { await api('POST', '/auth/logout'); } catch (_) { /* ignore */ }
+  S.me = null; location.hash = '#/login';
+}
+
+// ------------------------------------------------------------------ auth pages
+function authPage(mode) {
+  const email = h('input', { type: 'email', autocomplete: 'username', placeholder: 'you@example.org' });
+  const pw = h('input', { type: 'password', autocomplete: mode === 'setup' ? 'new-password' : 'current-password' });
+  const err = h('div', { class: 'err' });
+  const submit = async (e) => {
+    e.preventDefault(); err.textContent = '';
+    try {
+      const r = await api('POST', mode === 'setup' ? '/setup' : '/auth/login', { email: email.value, password: pw.value });
+      S.me = r.user; location.hash = '#/workflows';
+    } catch (ex) { err.textContent = ex.message; }
+  };
+  $app.replaceChildren(h('div', { class: 'auth-wrap' },
+    h('form', { class: 'auth-box', onsubmit: submit },
+      h('h2', {}, mode === 'setup' ? 'Create the admin account' : 'Sign in to n8r'),
+      h('div', { class: 'help' }, mode === 'setup'
+        ? 'First run: this account will be the administrator. Use 12+ characters with 3 of: lowercase, uppercase, digit, symbol.'
+        : 'Workflow automation'),
+      h('label', {}, 'Email'), email,
+      h('label', {}, 'Password'), pw,
+      h('div', { style: { marginTop: '16px' } }, h('button', { class: 'primary', type: 'submit', style: { width: '100%' } }, mode === 'setup' ? 'Create account' : 'Sign in')),
+      err)));
+  email.focus();
+}
+
+// ------------------------------------------------------------------ workflows list
+async function workflowsPage() {
+  const list = await api('GET', '/workflows');
+  const create = async () => {
+    const wf = await api('POST', '/workflows', {
+      name: 'My workflow',
+      nodes: [{ id: uid(), name: 'Manual Trigger', type: 'manualTrigger', position: [120, 200], parameters: {} }],
+      connections: [],
+    });
+    location.hash = '#/workflow/' + wf.id;
+  };
+  const toggle = async (w, cb) => {
+    try { await api('POST', `/workflows/${w.id}/activate`, { active: cb.checked }); toast(cb.checked ? 'Activated' : 'Deactivated'); }
+    catch (e) { cb.checked = !cb.checked; toast(e.message, true); }
+  };
+  const del = async (w) => {
+    if (!confirm(`Delete workflow "${w.name}"?`)) return;
+    await api('DELETE', '/workflows/' + w.id); route();
+  };
+  const fileIn = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      const j = JSON.parse(await f.text());
+      const wf = await api('POST', '/workflows', { name: j.name || f.name, nodes: j.nodes || [], connections: j.connections || [] });
+      toast('Imported'); location.hash = '#/workflow/' + wf.id;
+    } catch (ex) { toast('Import failed: ' + ex.message, true); }
+  } });
+  shell('workflows', h('div', { class: 'page' },
+    h('h1', {}, 'Workflows', h('span', { class: 'spacer' }), fileIn,
+      h('button', { onclick: () => fileIn.click() }, 'Import JSON'),
+      h('button', { class: 'primary', onclick: create }, '+ New workflow')),
+    list.length === 0 ? h('div', { class: 'card empty' }, 'No workflows yet. Create one to get started.') :
+      h('table', {},
+        h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Nodes'), h('th', {}, 'Updated'), h('th', {}, 'Active'), h('th', {}, '')),
+        list.map((w) => {
+          const cb = h('input', { type: 'checkbox', checked: w.active });
+          cb.addEventListener('click', (e) => e.stopPropagation());
+          cb.addEventListener('change', () => toggle(w, cb));
+          return h('tr', { class: 'click', onclick: () => { location.hash = '#/workflow/' + w.id; } },
+            h('td', {}, h('b', {}, w.name)), h('td', {}, w.nodeCount), h('td', {}, fmtTime(w.updatedAt)),
+            h('td', {}, cb),
+            h('td', {}, h('button', { class: 'small danger', onclick: (e) => { e.stopPropagation(); del(w); } }, 'Delete')));
+        }))));
+}
+
+// ------------------------------------------------------------------ editor
+const NODE_W = 190;
+const nodeH = (d) => Math.max(58, 24 * Math.max(d.inputs, d.outputs.length) + 14);
+const portY = (i, n, H) => ((i + 1) * H) / (n + 1);
+let E = null; // editor state
+
+async function editorPage(id) {
+  const [wf, creds] = await Promise.all([api('GET', '/workflows/' + id), api('GET', '/credentials')]);
+  S.creds = creds;
+  E = { wf, sel: null, dirty: false, run: null, pan: { x: 40, y: 20 }, zoom: 1, drag: null, outTab: 0 };
+
+  const nameInput = h('input', { class: 'name', value: wf.name, oninput: (e) => { E.wf.name = e.target.value; setDirty(); } });
+  const dirtyEl = h('span', { class: 'dirty' });
+  const active = h('input', { type: 'checkbox', checked: wf.active });
+  active.addEventListener('change', async () => {
+    try {
+      if (E.dirty) await save();
+      const r = await api('POST', `/workflows/${E.wf.id}/activate`, { active: active.checked });
+      E.wf.active = r.active; toast(r.active ? 'Workflow active' : 'Workflow inactive');
+    } catch (e) { active.checked = !active.checked; toast(e.message, true); }
+  });
+  const runBtn = h('button', { class: 'primary', onclick: execute }, '▶ Execute workflow');
+  E.runBtn = runBtn;
+  E.dirtyEl = dirtyEl;
+
+  const palette = h('div', { class: 'palette' },
+    ['trigger', 'action'].map((g) => [
+      h('h4', {}, g === 'trigger' ? 'Triggers' : 'Actions'),
+      S.nodeTypes.filter((d) => d.group === g).map((d) => h('div', {
+        class: 'pal-item', draggable: 'true', title: d.description,
+        ondragstart: (e) => e.dataTransfer.setData('text/n8r-node', d.type),
+        onclick: () => {
+          const r = E.canvas.getBoundingClientRect();
+          addNode(d.type, toWorld(r.left + r.width / 2 - 95, r.top + r.height / 2 - 30));
+        },
+      }, h('span', { class: 'dot', style: { background: d.color } }), d.displayName)),
+    ]));
+
+  E.edges = h('svg', { class: 'edges', width: '1', height: '1' });
+  E.world = h('div', { class: 'world' }, E.edges);
+  E.canvas = h('div', { class: 'canvas', tabindex: '0' }, E.world,
+    h('div', { class: 'canvas-tools' },
+      h('button', { class: 'small', onclick: () => zoomBy(1.2) }, '+'),
+      h('button', { class: 'small', onclick: () => zoomBy(1 / 1.2) }, '−'),
+      h('button', { class: 'small', onclick: fitView }, 'Fit')),
+    h('div', { class: 'canvas-hint' }, 'Drag from ● to ● to connect · Drag background to pan · Wheel to zoom · Del removes selection'));
+  E.side = h('div', { class: 'side' });
+
+  shell('workflows',
+    h('div', { class: 'edbar' },
+      h('button', { class: 'small', onclick: () => { location.hash = '#/workflows'; } }, '←'),
+      nameInput, dirtyEl, h('span', { class: 'spacer' }),
+      h('button', { class: 'small', onclick: () => { location.hash = '#/executions?workflowId=' + E.wf.id; } }, 'Executions'),
+      h('button', { class: 'small', onclick: exportWf }, 'Export'),
+      h('label', { class: 'switch' }, active, 'Active'),
+      h('button', { onclick: () => save().then(() => toast('Saved')).catch((e) => toast(e.message, true)) }, 'Save'),
+      runBtn),
+    h('div', { class: 'editor' }, palette, E.canvas, E.side));
+
+  bindCanvas();
+  renderCanvas();
+  renderSide();
+  if (wf.nodes.length) fitView();
+}
+
+function exportWf() {
+  const blob = new Blob([JSON.stringify(wfPayload(), null, 2)], { type: 'application/json' });
+  const a = h('a', { href: URL.createObjectURL(blob), download: (E.wf.name || 'workflow').replace(/[^\w.-]+/g, '_') + '.json' });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function setDirty() { E.dirty = true; E.dirtyEl.textContent = '● unsaved changes'; }
+function wfPayload() { return { name: E.wf.name, nodes: E.wf.nodes, connections: E.wf.connections }; }
+
+async function save() {
+  const r = await api('PUT', '/workflows/' + E.wf.id, wfPayload());
+  E.wf.updatedAt = r.updatedAt; E.dirty = false; E.dirtyEl.textContent = '';
+}
+
+async function execute() {
+  E.runBtn.disabled = true; E.runBtn.textContent = 'Running…';
+  try {
+    const r = await api('POST', `/workflows/${E.wf.id}/run`, { workflow: wfPayload() });
+    E.run = {};
+    for (const nr of r.nodeRuns) E.run[nr.nodeId] = nr;
+    if (r.status === 'success') toast(`Execution succeeded (${r.nodeRuns.length} nodes)`);
+    else toast('Execution failed: ' + r.error, true);
+    renderCanvas(); renderSide();
+  } catch (e) { toast(e.message, true); }
+  finally { E.runBtn.disabled = false; E.runBtn.textContent = '▶ Execute workflow'; }
+}
+
+function uniqueName(base) {
+  const names = new Set(E.wf.nodes.map((n) => n.name));
+  if (!names.has(base)) return base;
+  for (let i = 1; ; i++) if (!names.has(`${base} ${i}`)) return `${base} ${i}`;
+}
+
+function addNode(type, pos) {
+  const d = typeDesc(type);
+  const n = { id: uid(), name: uniqueName(d.displayName), type, position: [Math.round(pos.x), Math.round(pos.y)], parameters: {} };
+  E.wf.nodes.push(n);
+  E.sel = { kind: 'node', id: n.id };
+  setDirty(); renderCanvas(); renderSide();
+}
+
+function removeSelection() {
+  if (!E.sel) return;
+  if (E.sel.kind === 'node') {
+    E.wf.nodes = E.wf.nodes.filter((n) => n.id !== E.sel.id);
+    E.wf.connections = E.wf.connections.filter((c) => c.source !== E.sel.id && c.target !== E.sel.id);
+  } else {
+    E.wf.connections.splice(E.sel.index, 1);
+  }
+  E.sel = null; setDirty(); renderCanvas(); renderSide();
+}
+
+function toWorld(sx, sy) {
+  const r = E.canvas.getBoundingClientRect();
+  return { x: (sx - r.left - E.pan.x) / E.zoom, y: (sy - r.top - E.pan.y) / E.zoom };
+}
+function applyTransform() { E.world.style.transform = `translate(${E.pan.x}px, ${E.pan.y}px) scale(${E.zoom})`; }
+function zoomBy(f, cx, cy) {
+  const r = E.canvas.getBoundingClientRect();
+  cx = cx ?? r.left + r.width / 2; cy = cy ?? r.top + r.height / 2;
+  const before = toWorld(cx, cy);
+  E.zoom = Math.min(2, Math.max(0.3, E.zoom * f));
+  E.pan.x = cx - r.left - before.x * E.zoom; E.pan.y = cy - r.top - before.y * E.zoom;
+  applyTransform();
+}
+function fitView() {
+  if (!E.wf.nodes.length) return;
+  const xs = E.wf.nodes.map((n) => n.position[0]), ys = E.wf.nodes.map((n) => n.position[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs) + NODE_W, minY = Math.min(...ys), maxY = Math.max(...ys) + 80;
+  const r = E.canvas.getBoundingClientRect();
+  E.zoom = Math.min(1.2, Math.max(0.3, Math.min((r.width - 120) / (maxX - minX), (r.height - 120) / (maxY - minY))));
+  E.pan.x = (r.width - (maxX - minX) * E.zoom) / 2 - minX * E.zoom;
+  E.pan.y = (r.height - (maxY - minY) * E.zoom) / 2 - minY * E.zoom;
+  applyTransform();
+}
+
+function portPos(node, kind, idx) {
+  const d = typeDesc(node.type); const H = nodeH(d);
+  const n = kind === 'in' ? d.inputs : d.outputs.length;
+  return { x: node.position[0] + (kind === 'in' ? 0 : NODE_W), y: node.position[1] + portY(idx, n, H) };
+}
+function curve(a, b) {
+  const dx = Math.max(50, Math.abs(b.x - a.x) / 2);
+  return `M${a.x},${a.y} C${a.x + dx},${a.y} ${b.x - dx},${b.y} ${b.x},${b.y}`;
+}
+
+function renderEdges() {
+  const kids = [];
+  E.wf.connections.forEach((c, i) => {
+    const s = E.wf.nodes.find((n) => n.id === c.source), t = E.wf.nodes.find((n) => n.id === c.target);
+    if (!s || !t) return;
+    const sel = E.sel && E.sel.kind === 'edge' && E.sel.index === i;
+    kids.push(h('path', {
+      d: curve(portPos(s, 'out', c.sourceOutput), portPos(t, 'in', c.targetInput)), class: sel ? 'sel' : '',
+      onmousedown: (e) => { e.stopPropagation(); E.sel = { kind: 'edge', index: i }; renderCanvas(); renderSide(); },
+    }));
+  });
+  if (E.drag && E.drag.kind === 'connect' && E.drag.to) kids.push(h('path', { class: 'temp', d: curve(E.drag.from, E.drag.to) }));
+  E.edges.replaceChildren(...kids);
+}
+
+function renderCanvas() {
+  applyTransform();
+  [...E.world.querySelectorAll('.node')].forEach((n) => n.remove());
+  for (const node of E.wf.nodes) {
+    const d = typeDesc(node.type); const H = nodeH(d);
+    const run = E.run && E.run[node.id];
+    const cls = ['node'];
+    if (E.sel && E.sel.kind === 'node' && E.sel.id === node.id) cls.push('sel');
+    if (run) cls.push(run.error ? 'fail' : 'ok');
+    if (node.disabled) cls.push('disabled');
+    const el = h('div', { class: cls.join(' '), style: { left: node.position[0] + 'px', top: node.position[1] + 'px', height: H + 'px' } },
+      h('div', { class: 'stripe', style: { background: d.color } }),
+      h('div', { class: 'title', title: node.name }, node.name),
+      h('div', { class: 'sub' }, d.displayName + (node.disabled ? ' (disabled)' : '')),
+      run ? h('div', { class: 'count' }, run.error ? '✕ error' : '✓ ' + run.outputs.map((o) => o.length).join(' / ') + ' items') : null);
+    for (let i = 0; i < d.inputs; i++) {
+      el.append(h('div', { class: 'port in', 'data-node': node.id, 'data-idx': i, style: { top: portY(i, d.inputs, H) - 7 + 'px' }, title: d.inputs > 1 ? `Input ${i + 1}` : 'Input' }));
+    }
+    d.outputs.forEach((label, i) => {
+      const y = portY(i, d.outputs.length, H);
+      el.append(h('div', {
+        class: 'port out', style: { top: y - 7 + 'px' }, title: label,
+        onmousedown: (e) => {
+          e.stopPropagation(); e.preventDefault();
+          E.drag = { kind: 'connect', source: node.id, out: i, from: portPos(node, 'out', i), to: null };
+        },
+      }));
+      if (d.outputs.length > 1) el.append(h('div', { class: 'port-label', style: { top: y - 7 + 'px' } }, label));
+    });
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const w = toWorld(e.clientX, e.clientY);
+      E.drag = { kind: 'node', id: node.id, dx: w.x - node.position[0], dy: w.y - node.position[1], moved: false };
+      if (!(E.sel && E.sel.kind === 'node' && E.sel.id === node.id)) { E.sel = { kind: 'node', id: node.id }; E.outTab = 0; renderSide(); }
+      el.classList.add('sel');
+      E.world.querySelectorAll('.node.sel').forEach((x) => { if (x !== el) x.classList.remove('sel'); });
+    });
+    E.world.append(el);
+  }
+  renderEdges();
+}
+
+function bindCanvas() {
+  const c = E.canvas;
+  c.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    E.drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, px: E.pan.x, py: E.pan.y };
+    if (E.sel) { E.sel = null; renderCanvas(); renderSide(); }
+  });
+  c.addEventListener('wheel', (e) => { e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY); }, { passive: false });
+  c.addEventListener('dragover', (e) => e.preventDefault());
+  c.addEventListener('drop', (e) => {
+    e.preventDefault();
+    const t = e.dataTransfer.getData('text/n8r-node');
+    if (t) { const w = toWorld(e.clientX, e.clientY); addNode(t, { x: w.x - 95, y: w.y - 29 }); }
+  });
+  window.onmousemove = (e) => {
+    if (!E || !E.drag) return;
+    const d = E.drag;
+    if (d.kind === 'pan') { E.pan.x = d.px + e.clientX - d.sx; E.pan.y = d.py + e.clientY - d.sy; applyTransform(); }
+    else if (d.kind === 'node') {
+      const n = E.wf.nodes.find((x) => x.id === d.id); const w = toWorld(e.clientX, e.clientY);
+      n.position = [Math.round(w.x - d.dx), Math.round(w.y - d.dy)]; d.moved = true;
+      const el = [...E.world.querySelectorAll('.node')][E.wf.nodes.indexOf(n)];
+      if (el) { el.style.left = n.position[0] + 'px'; el.style.top = n.position[1] + 'px'; }
+      renderEdges();
+    } else if (d.kind === 'connect') { d.to = toWorld(e.clientX, e.clientY); renderEdges(); }
+  };
+  window.onmouseup = (e) => {
+    if (!E || !E.drag) return;
+    const d = E.drag; E.drag = null;
+    if (d.kind === 'node' && d.moved) setDirty();
+    if (d.kind === 'connect') {
+      const t = e.target.closest && e.target.closest('.port.in');
+      if (t) {
+        const conn = { source: d.source, sourceOutput: d.out, target: t.dataset.node, targetInput: Number(t.dataset.idx) };
+        const dup = E.wf.connections.some((c) => c.source === conn.source && c.sourceOutput === conn.sourceOutput && c.target === conn.target && c.targetInput === conn.targetInput);
+        if (conn.source !== conn.target && !dup) { E.wf.connections.push(conn); setDirty(); }
+      }
+      renderEdges();
+    }
+  };
+  window.onkeydown = (e) => {
+    if (!E || !document.body.contains(E.canvas)) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+    if ((e.key === 'Delete' || e.key === 'Backspace') && E.sel) { e.preventDefault(); removeSelection(); }
+    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); save().then(() => toast('Saved')).catch((x) => toast(x.message, true)); }
+  };
+}
+
+// ---------------------------------------------------- side panel (node parameters + output)
+function paramInput(node, p) {
+  const cur = node.parameters[p.name] !== undefined ? node.parameters[p.name] : p.default;
+  const set = (v) => { node.parameters[p.name] = v; setDirty(); };
+  switch (p.kind) {
+    case 'boolean':
+      return h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: !!cur, onchange: (e) => set(e.target.checked) }), p.label);
+    case 'options':
+      return h('select', { onchange: (e) => { set(e.target.value); renderSide(); } },
+        p.options.map((o) => h('option', { value: o, selected: o === cur ? 'selected' : null }, o)));
+    case 'json': case 'code':
+      return h('textarea', { spellcheck: 'false', rows: p.kind === 'code' ? 12 : 5, value: typeof cur === 'string' ? cur : pretty(cur), oninput: (e) => set(e.target.value) });
+    case 'credential': {
+      const opts = S.creds.filter((c) => !p.credentialType || c.type === p.credentialType);
+      return h('select', { onchange: (e) => set(e.target.value) },
+        h('option', { value: '' }, '— none —'),
+        opts.map((c) => h('option', { value: c.id, selected: c.id === cur ? 'selected' : null }, `${c.name} (${c.type})`)));
+    }
+    case 'fields': {
+      const rows = Array.isArray(cur) ? cur.map((x) => ({ ...x })) : [];
+      const box = h('div', {});
+      const draw = () => {
+        box.replaceChildren(
+          ...rows.map((r, i) => h('div', { class: 'field-row' },
+            h('input', { placeholder: 'name', value: r.name || '', oninput: (e) => { r.name = e.target.value; set(rows); } }),
+            h('input', { placeholder: 'value or {{ expression }}', value: r.value ?? '', oninput: (e) => { r.value = e.target.value; set(rows); } }),
+            h('button', { class: 'small', onclick: () => { rows.splice(i, 1); set(rows); draw(); } }, '✕'))),
+          h('button', { class: 'small', onclick: () => { rows.push({ name: '', value: '' }); set(rows); draw(); } }, '+ Add'));
+      };
+      draw();
+      return box;
+    }
+    default:
+      return h('input', { value: cur ?? '', placeholder: p.placeholder || '', oninput: (e) => set(e.target.value) });
+  }
+}
+
+function renderSide() {
+  const side = E.side;
+  if (!E.sel || E.sel.kind !== 'node') {
+    const runs = E.run ? Object.values(E.run) : [];
+    side.replaceChildren(...[
+      h('h3', {}, 'Workflow'),
+      h('div', { class: 'desc' }, 'Click a node to edit it. Drag nodes in from the left panel.'),
+      E.sel && E.sel.kind === 'edge' ? h('div', { class: 'card' }, 'Connection selected. ', h('button', { class: 'small danger', onclick: removeSelection }, 'Delete connection')) : null,
+      h('div', { class: 'card' },
+        h('b', {}, 'Expressions'),
+        h('div', { class: 'help' }, 'Any text parameter can use {{ }} expressions:'),
+        h('pre', { class: 'json' }, '{{ $json.field }}\n{{ $json["key with spaces"] }}\n{{ $node["HTTP Request"].json.id }}\n{{ $json.price * 1.1 }}\n{{ "Hi " + $json.name }}\n{{ $now }}  {{ $today }}  {{ $itemIndex }}')),
+      runs.length ? h('div', { class: 'card' }, h('b', {}, 'Last run'), runs.map((r) => h('div', { class: 'help' }, `${r.nodeName}: ${r.error ? 'error' : r.outputs.map((o) => o.length).join('/') + ' items'} · ${r.durationMs} ms`))) : null].filter(Boolean));
+    return;
+  }
+  const node = E.wf.nodes.find((n) => n.id === E.sel.id);
+  if (!node) return;
+  const d = typeDesc(node.type);
+  const nameInput = h('input', { value: node.name });
+  nameInput.addEventListener('change', () => {
+    const v = nameInput.value.trim();
+    if (!v || E.wf.nodes.some((n) => n !== node && n.name === v)) { toast('Node names must be unique and non-empty', true); nameInput.value = node.name; return; }
+    node.name = v; setDirty(); renderCanvas();
+  });
+  const parts = [
+    h('h3', {}, d.displayName), h('div', { class: 'desc' }, d.description),
+    h('label', {}, 'Node name'), nameInput,
+    h('label', { class: 'switch', style: { marginTop: '8px' } }, h('input', { type: 'checkbox', checked: !!node.disabled, onchange: (e) => { node.disabled = e.target.checked; setDirty(); renderCanvas(); } }), 'Disabled (pass items through)'),
+  ];
+  if (node.type === 'webhook') {
+    const path = (node.parameters.path || '').replace(/^\/+|\/+$/g, '');
+    parts.push(h('label', {}, 'Webhook URL (when workflow is active)'), h('div', { class: 'webhook-url' }, `${location.origin}/webhook/${path || '<path>'}`));
+  }
+  for (const p of d.parameters) {
+    if (p.kind === 'boolean') parts.push(h('div', { style: { marginTop: '10px' } }, paramInput(node, p)));
+    else parts.push(h('label', {}, p.label), paramInput(node, p));
+    if (p.help) parts.push(h('div', { class: 'help' }, p.help));
+  }
+  const run = E.run && E.run[node.id];
+  parts.push(h('h3', { style: { marginTop: '22px' } }, 'Output'));
+  if (!run) parts.push(h('div', { class: 'help' }, 'Execute the workflow to see this node\'s output.'));
+  else if (run.error) parts.push(h('pre', { class: 'json', style: { background: '#450a0a' } }, run.error));
+  else {
+    if (run.outputs.length > 1) {
+      parts.push(h('div', { class: 'tabs' }, run.outputs.map((o, i) => h('button', {
+        class: 'small' + (E.outTab === i ? ' on' : ''), onclick: () => { E.outTab = i; renderSide(); },
+      }, `${d.outputs[i] || 'out ' + i} (${o.length})`))));
+    }
+    const out = run.outputs[Math.min(E.outTab, run.outputs.length - 1)] || [];
+    parts.push(h('div', { class: 'help' }, `${out.length} item(s) · ${run.durationMs} ms`), h('pre', { class: 'json' }, pretty(out)));
+  }
+  parts.push(h('div', { style: { marginTop: '16px' } }, h('button', { class: 'danger', onclick: removeSelection }, 'Delete node')));
+  side.replaceChildren(...parts);
+}
+
+// ------------------------------------------------------------------ executions
+async function executionsPage(params) {
+  const wfId = params.get('workflowId');
+  const list = await api('GET', '/executions' + (wfId ? '?workflowId=' + encodeURIComponent(wfId) : ''));
+  const detail = h('div', {});
+  const show = async (x) => {
+    const e = await api('GET', '/executions/' + x.id);
+    detail.replaceChildren(h('div', { class: 'card' },
+      h('h3', { style: { marginTop: 0 } }, `${e.workflowName} — `, statusBadge(e.status)),
+      h('div', { class: 'help' }, `Execution ${e.id} · ${e.mode} · started ${fmtTime(e.startedAt)} · finished ${fmtTime(e.finishedAt)}`),
+      e.error ? h('pre', { class: 'json', style: { background: '#450a0a' } }, e.error) : null,
+      !e.nodeRuns ? h('div', { class: 'help' }, 'Execution data was not saved (see N8R_SAVE_EXECUTION_DATA).') :
+        e.nodeRuns.map((r) => h('details', {},
+          h('summary', {}, `${r.nodeName} — ${r.error ? 'error' : r.outputs.map((o) => o.length).join('/') + ' items'} (${r.durationMs} ms)`),
+          h('pre', { class: 'json' }, r.error ? r.error : pretty(r.outputs)))),
+      h('div', { class: 'row', style: { marginTop: '10px' } },
+        h('button', { class: 'small', onclick: () => { location.hash = '#/workflow/' + e.workflowId; } }, 'Open workflow'),
+        h('button', { class: 'small danger', onclick: async () => { if (confirm('Delete this execution record?')) { await api('DELETE', '/executions/' + e.id); route(); } } }, 'Delete record'))));
+    detail.scrollIntoView({ behavior: 'smooth' });
+  };
+  shell('executions', h('div', { class: 'page' },
+    h('h1', {}, 'Executions', wfId ? h('button', { class: 'small', onclick: () => { location.hash = '#/executions'; } }, 'Show all') : null,
+      h('span', { class: 'spacer' }), h('button', { class: 'small', onclick: route }, 'Refresh')),
+    list.length === 0 ? h('div', { class: 'card empty' }, 'No executions yet.') :
+      h('table', {},
+        h('tr', {}, h('th', {}, 'Workflow'), h('th', {}, 'Status'), h('th', {}, 'Mode'), h('th', {}, 'Started'), h('th', {}, 'Error')),
+        list.map((x) => h('tr', { class: 'click', onclick: () => show(x) },
+          h('td', {}, x.workflowName), h('td', {}, statusBadge(x.status)), h('td', {}, x.mode),
+          h('td', {}, fmtTime(x.startedAt)), h('td', {}, x.error ? x.error.slice(0, 90) : '')))),
+    h('div', { style: { marginTop: '16px' } }, detail)));
+}
+
+// ------------------------------------------------------------------ credentials
+async function credentialsPage() {
+  const [list, types] = await Promise.all([api('GET', '/credentials'), api('GET', '/credential-types')]);
+  S.creds = list; S.credTypes = types;
+  const formBox = h('div', {});
+  const openForm = (existing) => {
+    let type = existing ? existing.type : types[0].type;
+    const name = h('input', { value: existing ? existing.name : '' });
+    const fieldsBox = h('div', {});
+    const inputs = {};
+    const drawFields = () => {
+      const t = types.find((x) => x.type === type);
+      fieldsBox.replaceChildren(...t.fields.flatMap((f) => {
+        inputs[f.name] = h('input', { type: f.secret ? 'password' : 'text', autocomplete: 'off', placeholder: existing ? '(re-enter value)' : '' });
+        return [h('label', {}, f.label), inputs[f.name]];
+      }));
+    };
+    const typeSel = h('select', { disabled: !!existing, onchange: (e) => { type = e.target.value; drawFields(); } },
+      types.map((t) => h('option', { value: t.type, selected: t.type === type ? 'selected' : null }, t.displayName)));
+    drawFields();
+    const submit = async () => {
+      const data = {};
+      for (const [k, el] of Object.entries(inputs)) data[k] = el.value;
+      try {
+        if (existing) await api('PUT', '/credentials/' + existing.id, { name: name.value, type, data });
+        else await api('POST', '/credentials', { name: name.value, type, data });
+        toast('Credential saved (encrypted)'); route();
+      } catch (e) { toast(e.message, true); }
+    };
+    formBox.replaceChildren(h('div', { class: 'card', style: { maxWidth: '520px' } },
+      h('h3', { style: { marginTop: 0 } }, existing ? 'Update credential' : 'New credential'),
+      h('label', {}, 'Name'), name, h('label', {}, 'Type'), typeSel, fieldsBox,
+      h('div', { class: 'help' }, 'Values are encrypted with AES-256-GCM and are never shown again or returned by the API.'),
+      h('div', { class: 'row', style: { marginTop: '12px' } },
+        h('button', { class: 'primary', onclick: submit }, 'Save'),
+        h('button', { onclick: () => formBox.replaceChildren() }, 'Cancel'))));
+  };
+  shell('credentials', h('div', { class: 'page' },
+    h('h1', {}, 'Credentials', h('span', { class: 'spacer' }), h('button', { class: 'primary', onclick: () => openForm(null) }, '+ New credential')),
+    formBox,
+    list.length === 0 ? h('div', { class: 'card empty' }, 'No credentials stored.') :
+      h('table', {},
+        h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Type'), h('th', {}, 'Updated'), h('th', {}, '')),
+        list.map((c) => h('tr', {},
+          h('td', {}, h('b', {}, c.name)), h('td', {}, c.type), h('td', {}, fmtTime(c.updatedAt)),
+          h('td', {}, h('div', { class: 'row' },
+            h('button', { class: 'small', onclick: () => openForm(c) }, 'Update'),
+            h('button', { class: 'small danger', onclick: async () => { if (confirm(`Delete credential "${c.name}"?`)) { await api('DELETE', '/credentials/' + c.id); route(); } } }, 'Delete'))))))));
+}
+
+// ------------------------------------------------------------------ settings / users / audit
+async function settingsPage() {
+  const isAdmin = S.me.role === 'admin';
+  const cur = h('input', { type: 'password', autocomplete: 'current-password' });
+  const nw = h('input', { type: 'password', autocomplete: 'new-password' });
+  const pwCard = h('div', { class: 'card', style: { maxWidth: '420px' } },
+    h('h3', { style: { marginTop: 0 } }, 'Change your password'),
+    h('label', {}, 'Current password'), cur, h('label', {}, 'New password'), nw,
+    h('div', { style: { marginTop: '12px' } }, h('button', { class: 'primary', onclick: async () => {
+      try { await api('POST', '/auth/password', { currentPassword: cur.value, newPassword: nw.value }); toast('Password changed — please sign in again'); location.hash = '#/login'; }
+      catch (e) { toast(e.message, true); }
+    } }, 'Change password')));
+  const content = [h('h1', {}, 'Settings'), pwCard];
+
+  if (isAdmin) {
+    const [users, audit] = await Promise.all([api('GET', '/users'), api('GET', '/audit?limit=200')]);
+    const email = h('input', { type: 'email', placeholder: 'email' });
+    const pw = h('input', { type: 'password', placeholder: 'initial password', autocomplete: 'new-password' });
+    const role = h('select', {}, h('option', { value: 'member' }, 'member'), h('option', { value: 'admin' }, 'admin'));
+    content.push(
+      h('h1', { style: { marginTop: '28px' } }, 'Users'),
+      h('div', { class: 'card' }, h('div', { class: 'row' }, email, pw, h('div', { style: { width: '160px' } }, role),
+        h('button', { class: 'primary', onclick: async () => {
+          try { await api('POST', '/users', { email: email.value, password: pw.value, role: role.value }); toast('User created'); route(); }
+          catch (e) { toast(e.message, true); }
+        } }, 'Add user'))),
+      h('table', {},
+        h('tr', {}, h('th', {}, 'Email'), h('th', {}, 'Role'), h('th', {}, 'Status'), h('th', {}, 'Created'), h('th', {}, '')),
+        users.map((u) => h('tr', {},
+          h('td', {}, u.email), h('td', {}, u.role), h('td', {}, u.disabled ? statusBadge('disabled') : h('span', { class: 'badge on' }, 'active')),
+          h('td', {}, fmtTime(u.createdAt)),
+          h('td', {}, u.id === S.me.id ? '' : h('button', { class: 'small', onclick: async () => {
+            try { await api('POST', `/users/${u.id}/disable`, { disabled: !u.disabled }); route(); } catch (e) { toast(e.message, true); }
+          } }, u.disabled ? 'Enable' : 'Disable'))))),
+      h('h1', { style: { marginTop: '28px' } }, 'Audit log', h('span', { class: 'help' }, 'Most recent 200 events (append-only)')),
+      h('table', {},
+        h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Actor'), h('th', {}, 'Action'), h('th', {}, 'Target'), h('th', {}, 'Detail'), h('th', {}, 'IP')),
+        audit.map((a) => h('tr', {}, h('td', {}, fmtTime(a.ts)), h('td', {}, a.actor), h('td', {}, a.action), h('td', {}, a.target), h('td', {}, a.detail), h('td', {}, a.ip || '')))));
+  }
+  shell('settings', h('div', { class: 'page' }, ...content));
+}
+
+// ------------------------------------------------------------------ router
+async function route() {
+  const hash = location.hash || '#/workflows';
+  const [path, qs] = hash.slice(1).split('?');
+  const params = new URLSearchParams(qs || '');
+  try {
+    if (!S.me) {
+      const setup = await api('GET', '/setup');
+      if (setup.needsSetup) return authPage('setup');
+      if (path !== '/login') {
+        try { S.me = (await api('GET', '/auth/me')).user; } catch (_) { return; }
+      } else return authPage('login');
+    }
+    if (path === '/login') { S.me = null; return authPage('login'); }
+    if (!S.nodeTypes.length) S.nodeTypes = await api('GET', '/node-types');
+    if (path.startsWith('/workflow/')) return await editorPage(path.slice('/workflow/'.length));
+    if (path === '/executions') return await executionsPage(params);
+    if (path === '/credentials') return await credentialsPage();
+    if (path === '/settings') return await settingsPage();
+    return await workflowsPage();
+  } catch (e) { toast(e.message, true); }
+}
+
+let lastHash = location.hash;
+window.addEventListener('hashchange', () => {
+  if (E && E.dirty && lastHash.startsWith('#/workflow/') && !confirm('You have unsaved changes. Leave anyway?')) {
+    history.replaceState(null, '', lastHash); return;
+  }
+  if (!location.hash.startsWith('#/workflow/')) E = null;
+  lastHash = location.hash;
+  route();
+});
+window.addEventListener('beforeunload', (e) => { if (E && E.dirty) { e.preventDefault(); e.returnValue = ''; } });
+route();

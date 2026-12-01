@@ -1,0 +1,169 @@
+//! n8r — a self-hosted, n8n-style workflow automation server written in Rust.
+
+mod api;
+mod crypto;
+mod db;
+mod engine;
+mod expr;
+mod models;
+mod nodes;
+mod scheduler;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub data_dir: PathBuf,
+    pub session_hours: i64,
+    pub save_execution_data: String,
+    pub retention_days: i64,
+    pub max_concurrent: usize,
+    pub secure_cookie: bool,
+    pub trust_proxy: bool,
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let save = env_or("N8R_SAVE_EXECUTION_DATA", "all").to_lowercase();
+        if !["all", "errors", "none"].contains(&save.as_str()) {
+            return Err(anyhow!("N8R_SAVE_EXECUTION_DATA must be all, errors or none"));
+        }
+        Ok(Config {
+            host: env_or("N8R_HOST", "127.0.0.1"),
+            port: env_or("N8R_PORT", "5678").parse().context("N8R_PORT")?,
+            data_dir: PathBuf::from(env_or("N8R_DATA_DIR", "./data")),
+            session_hours: env_or("N8R_SESSION_HOURS", "8").parse().context("N8R_SESSION_HOURS")?,
+            save_execution_data: save,
+            retention_days: env_or("N8R_EXECUTION_RETENTION_DAYS", "30").parse().context("N8R_EXECUTION_RETENTION_DAYS")?,
+            max_concurrent: env_or("N8R_MAX_CONCURRENT", "10").parse().context("N8R_MAX_CONCURRENT")?,
+            secure_cookie: env_or("N8R_SECURE_COOKIE", "false") == "true",
+            trust_proxy: env_or("N8R_TRUST_PROXY", "false") == "true",
+        })
+    }
+}
+
+pub struct AppState {
+    pub config: Config,
+    pub db: db::Db,
+    pub vault: crypto::Vault,
+    pub http: reqwest::Client,
+    pub exec_limit: tokio::sync::Semaphore,
+    pub schedules: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
+    pub login_failures: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl AppState {
+    pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str, ip: Option<&str>) {
+        if let Err(e) = self.db.audit(actor, action, target, detail, ip) {
+            tracing::error!("audit write failed: {e}");
+        }
+    }
+
+    /// Decrypt a stored credential. Returns (type, data).
+    pub fn load_credential(&self, id: &str) -> Result<(String, Value)> {
+        let (name, ctype, nonce, ct) = self.db.get_credential_raw(id)?.ok_or_else(|| anyhow!("credential not found"))?;
+        let plain = self.vault.decrypt(id, &nonce, &ct)?;
+        self.audit("engine", "credential.use", id, &format!("name={name}"), None);
+        Ok((ctype, serde_json::from_slice(&plain)?))
+    }
+
+    pub fn build(config: Config, db: db::Db) -> Result<Self> {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let vault = crypto::Vault::load(std::env::var("N8R_ENCRYPTION_KEY").ok().as_deref(), &config.data_dir)?;
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("n8r/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?;
+        Ok(AppState {
+            exec_limit: tokio::sync::Semaphore::new(config.max_concurrent.max(1)),
+            config,
+            db,
+            vault,
+            http,
+            schedules: Mutex::new(HashMap::new()),
+            login_failures: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,n8r=info".into()))
+        .init();
+
+    let config = Config::from_env()?;
+    std::fs::create_dir_all(&config.data_dir).with_context(|| format!("creating {}", config.data_dir.display()))?;
+    let db = db::Db::open(&config.data_dir.join("n8r.sqlite"))?;
+    let state = Arc::new(AppState::build(config.clone(), db)?);
+
+    let orphaned = state.db.mark_orphaned_executions()?;
+    if orphaned > 0 {
+        tracing::warn!("marked {orphaned} interrupted execution(s) as failed");
+    }
+    bootstrap_admin(&state)?;
+    scheduler::start_all(state.clone());
+    scheduler::start_housekeeping(state.clone());
+
+    let app = api::router(state.clone());
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse().context("bad N8R_HOST/N8R_PORT")?;
+    if !addr.ip().is_loopback() {
+        tracing::warn!("listening on {addr} (not loopback). Put n8r behind an HTTPS reverse proxy and set N8R_SECURE_COOKIE=true.");
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("n8r listening on http://{addr}");
+    if state.db.user_count()? == 0 {
+        tracing::info!("no users yet — open the editor in a browser to create the admin account");
+    }
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutting down");
+        })
+        .await?;
+    Ok(())
+}
+
+/// Optionally create the first admin from N8R_ADMIN_EMAIL / N8R_ADMIN_PASSWORD.
+fn bootstrap_admin(state: &AppState) -> Result<()> {
+    if state.db.user_count()? > 0 {
+        return Ok(());
+    }
+    if let (Ok(email), Ok(pw)) = (std::env::var("N8R_ADMIN_EMAIL"), std::env::var("N8R_ADMIN_PASSWORD")) {
+        crypto::validate_password_strength(&pw)?;
+        let u = state.db.create_user(email.trim(), &crypto::hash_password(&pw)?, "admin")?;
+        state.audit("system", "user.create", &u.id, &format!("bootstrap admin {}", u.email), None);
+        tracing::info!("created admin user {}", u.email);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn test_state() -> AppState {
+    let dir = std::env::temp_dir().join(format!("n8r-state-{}", uuid::Uuid::new_v4()));
+    let config = Config {
+        host: "127.0.0.1".into(),
+        port: 0,
+        data_dir: dir,
+        session_hours: 1,
+        save_execution_data: "all".into(),
+        retention_days: 30,
+        max_concurrent: 4,
+        secure_cookie: false,
+        trust_proxy: false,
+    };
+    AppState::build(config, db::Db::open_in_memory().unwrap()).unwrap()
+}

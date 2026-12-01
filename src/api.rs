@@ -1,0 +1,681 @@
+//! HTTP layer: REST API, auth, webhooks and the embedded editor UI.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use tower_http::set_header::SetResponseHeaderLayer;
+
+use crate::crypto;
+use crate::db::User;
+use crate::engine::{self, RunRequest};
+use crate::models::Workflow;
+use crate::nodes;
+use crate::scheduler;
+use crate::AppState;
+
+type S = Arc<AppState>;
+const COOKIE: &str = "n8r_session";
+const MAX_FAILED_LOGINS: u32 = 5;
+const LOCKOUT: Duration = Duration::from_secs(15 * 60);
+
+// ------------------------------------------------------------------ errors
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        // Don't leak internals (which may include data) to clients.
+        tracing::error!("internal error: {e:#}");
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into())
+    }
+}
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+fn not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "not found".into())
+}
+
+type R<T> = Result<T, ApiError>;
+
+// ------------------------------------------------------------------ auth extractor
+
+pub struct AuthUser {
+    pub user: User,
+    pub ip: Option<String>,
+}
+
+impl AuthUser {
+    fn require_admin(&self) -> R<()> {
+        if self.user.role == "admin" {
+            Ok(())
+        } else {
+            Err(ApiError(StatusCode::FORBIDDEN, "admin role required".into()))
+        }
+    }
+}
+
+fn client_ip(parts: &Parts, trust_proxy: bool) -> Option<String> {
+    if trust_proxy {
+        if let Some(f) = parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            return f.split(',').next().map(|s| s.trim().to_string());
+        }
+    }
+    parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string())
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == COOKIE).then(|| v.to_string())
+    })
+}
+
+impl FromRequestParts<S> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let unauth = || ApiError(StatusCode::UNAUTHORIZED, "authentication required".into());
+        let bearer = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|s| s.trim().to_string());
+        let (token, via_cookie) = match bearer {
+            Some(t) => (t, false),
+            None => (cookie_token(&parts.headers).ok_or_else(unauth)?, true),
+        };
+        // CSRF: cookie-authenticated state changes must carry a custom header,
+        // which browsers won't send cross-origin without a (denied) CORS preflight.
+        if via_cookie && !matches!(parts.method, Method::GET | Method::HEAD) && parts.headers.get("x-n8r-csrf").is_none() {
+            return Err(ApiError(StatusCode::FORBIDDEN, "missing CSRF header".into()));
+        }
+        let user = state.db.session_user(&crypto::sha256_hex(&token))?.ok_or_else(unauth)?;
+        Ok(AuthUser { user, ip: client_ip(parts, state.config.trust_proxy) })
+    }
+}
+
+pub struct ClientIp(Option<String>);
+impl FromRequestParts<S> for ClientIp {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        Ok(ClientIp(client_ip(parts, state.config.trust_proxy)))
+    }
+}
+
+// ------------------------------------------------------------------ router
+
+pub fn router(state: S) -> Router {
+    let api = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/setup", get(setup_status).post(setup))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/me", get(me))
+        .route("/auth/password", post(change_password))
+        .route("/node-types", get(node_types))
+        .route("/credential-types", get(credential_types))
+        .route("/workflows", get(list_workflows).post(create_workflow))
+        .route("/workflows/{id}", get(get_workflow).put(update_workflow).delete(delete_workflow))
+        .route("/workflows/{id}/activate", post(activate_workflow))
+        .route("/workflows/{id}/run", post(run_workflow))
+        .route("/executions", get(list_executions))
+        .route("/executions/{id}", get(get_execution).delete(delete_execution))
+        .route("/credentials", get(list_credentials).post(create_credential))
+        .route("/credentials/{id}", axum::routing::put(update_credential).delete(delete_credential))
+        .route("/users", get(list_users).post(create_user))
+        .route("/users/{id}/disable", post(disable_user))
+        .route("/audit", get(list_audit))
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
+
+    Router::new()
+        .nest("/api", api)
+        .route("/webhook/{*path}", any(webhook))
+        .route("/", get(|| async { static_file("index.html") }))
+        .route("/app.js", get(|| async { static_file("app.js") }))
+        .route("/style.css", get(|| async { static_file("style.css") }))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
+        .layer(SetResponseHeaderLayer::overriding(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
+        .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+        ))
+        .with_state(state)
+}
+
+fn static_file(name: &str) -> Response {
+    let (body, ctype): (&'static str, &str) = match name {
+        "index.html" => (include_str!("../web/index.html"), "text/html; charset=utf-8"),
+        "app.js" => (include_str!("../web/app.js"), "application/javascript; charset=utf-8"),
+        "style.css" => (include_str!("../web/style.css"), "text/css; charset=utf-8"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+// ------------------------------------------------------------------ auth handlers
+
+#[derive(Deserialize)]
+struct Credentials {
+    email: String,
+    password: String,
+    /// API clients may ask for the bearer token in the body; the browser UI
+    /// relies on the HttpOnly cookie only, so the token is never exposed to JS.
+    #[serde(default, rename = "returnToken")]
+    return_token: bool,
+}
+
+fn session_cookie(state: &AppState, token: &str, max_age: i64) -> HeaderValue {
+    let secure = if state.config.secure_cookie { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}")).unwrap()
+}
+
+fn start_session(state: &AppState, user: &User, return_token: bool) -> R<Response> {
+    let token = crypto::new_token();
+    let expires = chrono::Utc::now() + chrono::Duration::hours(state.config.session_hours);
+    state.db.create_session(&crypto::sha256_hex(&token), &user.id, &expires.to_rfc3339())?;
+    let mut body = json!({ "user": user, "expiresAt": expires.to_rfc3339() });
+    if return_token {
+        body["token"] = json!(token);
+    }
+    let mut resp = Json(body).into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, session_cookie(state, &token, state.config.session_hours * 3600));
+    Ok(resp)
+}
+
+async fn setup_status(State(st): State<S>) -> R<Json<Value>> {
+    Ok(Json(json!({ "needsSetup": st.db.user_count()? == 0 })))
+}
+
+async fn setup(State(st): State<S>, ClientIp(ip): ClientIp, Json(c): Json<Credentials>) -> R<Response> {
+    if st.db.user_count()? > 0 {
+        return Err(ApiError(StatusCode::CONFLICT, "setup already completed".into()));
+    }
+    let email = c.email.trim().to_lowercase();
+    if !email.contains('@') {
+        return Err(bad("a valid email is required"));
+    }
+    crypto::validate_password_strength(&c.password).map_err(|e| bad(e.to_string()))?;
+    let user = st.db.create_user(&email, &crypto::hash_password(&c.password)?, "admin")?;
+    st.audit(&user.email, "user.create", &user.id, "initial admin via setup", ip.as_deref());
+    start_session(&st, &user, c.return_token)
+}
+
+async fn login(State(st): State<S>, ClientIp(ip): ClientIp, Json(c): Json<Credentials>) -> R<Response> {
+    let email = c.email.trim().to_lowercase();
+    {
+        let mut f = st.login_failures.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((count, since)) = f.get(&email) {
+            if *count >= MAX_FAILED_LOGINS && since.elapsed() < LOCKOUT {
+                drop(f);
+                st.audit(&email, "auth.login.locked", &email, "login attempt while locked out", ip.as_deref());
+                return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts; try again later".into()));
+            }
+            if since.elapsed() >= LOCKOUT {
+                f.remove(&email);
+            }
+        }
+    }
+    let user = st.db.user_by_email(&email)?;
+    let ok = match &user {
+        Some(u) => crypto::verify_password(&c.password, &u.password_hash) && !u.disabled,
+        None => {
+            crypto::verify_password(&c.password, crypto::dummy_hash());
+            false
+        }
+    };
+    if !ok {
+        let mut f = st.login_failures.lock().unwrap_or_else(|p| p.into_inner());
+        let e = f.entry(email.clone()).or_insert((0, Instant::now()));
+        e.0 += 1;
+        drop(f);
+        st.audit(&email, "auth.login.failed", &email, "invalid credentials", ip.as_deref());
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid email or password".into()));
+    }
+    let user = user.unwrap();
+    st.login_failures.lock().unwrap_or_else(|p| p.into_inner()).remove(&email);
+    st.audit(&user.email, "auth.login", &user.id, "", ip.as_deref());
+    start_session(&st, &user, c.return_token)
+}
+
+async fn logout(State(st): State<S>, auth: AuthUser, headers: HeaderMap) -> R<Response> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(String::from)
+        .or_else(|| cookie_token(&headers));
+    if let Some(t) = token {
+        st.db.delete_session(&crypto::sha256_hex(&t))?;
+    }
+    st.audit(&auth.user.email, "auth.logout", &auth.user.id, "", auth.ip.as_deref());
+    let mut resp = Json(json!({"ok": true})).into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, "", 0));
+    Ok(resp)
+}
+
+async fn me(auth: AuthUser) -> Json<Value> {
+    Json(json!({ "user": auth.user }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PwChange {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(State(st): State<S>, auth: AuthUser, Json(p): Json<PwChange>) -> R<Json<Value>> {
+    if !crypto::verify_password(&p.current_password, &auth.user.password_hash) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "current password is wrong".into()));
+    }
+    crypto::validate_password_strength(&p.new_password).map_err(|e| bad(e.to_string()))?;
+    st.db.set_password(&auth.user.id, &crypto::hash_password(&p.new_password)?)?;
+    st.audit(&auth.user.email, "user.password_change", &auth.user.id, "all sessions revoked", auth.ip.as_deref());
+    Ok(Json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------------ users / audit (admin)
+
+async fn list_users(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
+    auth.require_admin()?;
+    Ok(Json(json!(st.db.list_users()?)))
+}
+
+#[derive(Deserialize)]
+struct NewUser {
+    email: String,
+    password: String,
+    role: String,
+}
+
+async fn create_user(State(st): State<S>, auth: AuthUser, Json(n): Json<NewUser>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    if !["admin", "member"].contains(&n.role.as_str()) {
+        return Err(bad("role must be admin or member"));
+    }
+    let email = n.email.trim().to_lowercase();
+    if !email.contains('@') {
+        return Err(bad("a valid email is required"));
+    }
+    crypto::validate_password_strength(&n.password).map_err(|e| bad(e.to_string()))?;
+    let u = st.db.create_user(&email, &crypto::hash_password(&n.password)?, &n.role).map_err(|e| bad(e.to_string()))?;
+    st.audit(&auth.user.email, "user.create", &u.id, &format!("{} role={}", u.email, u.role), auth.ip.as_deref());
+    Ok(Json(json!(u)))
+}
+
+#[derive(Deserialize)]
+struct DisableReq {
+    disabled: bool,
+}
+
+async fn disable_user(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(d): Json<DisableReq>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    if id == auth.user.id {
+        return Err(bad("you cannot disable yourself"));
+    }
+    st.db.user_by_id(&id)?.ok_or_else(not_found)?;
+    st.db.set_user_disabled(&id, d.disabled)?;
+    st.audit(&auth.user.email, if d.disabled { "user.disable" } else { "user.enable" }, &id, "", auth.ip.as_deref());
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    limit: Option<i64>,
+    before: Option<i64>,
+}
+
+async fn list_audit(State(st): State<S>, auth: AuthUser, Query(q): Query<AuditQuery>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    Ok(Json(json!(st.db.list_audit(q.limit.unwrap_or(200).clamp(1, 1000), q.before)?)))
+}
+
+// ------------------------------------------------------------------ metadata
+
+async fn node_types(_auth: AuthUser) -> Json<Value> {
+    Json(json!(nodes::descriptions()))
+}
+
+fn credential_type_list() -> Value {
+    json!([
+        {"type": "httpHeaderAuth", "displayName": "Header Auth", "fields": [
+            {"name": "name", "label": "Header name"}, {"name": "value", "label": "Header value", "secret": true}]},
+        {"type": "httpBasicAuth", "displayName": "Basic Auth", "fields": [
+            {"name": "user", "label": "User"}, {"name": "password", "label": "Password", "secret": true}]},
+        {"type": "bearerToken", "displayName": "Bearer Token", "fields": [
+            {"name": "token", "label": "Token", "secret": true}]}
+    ])
+}
+
+async fn credential_types(_auth: AuthUser) -> Json<Value> {
+    Json(credential_type_list())
+}
+
+// ------------------------------------------------------------------ workflows
+
+async fn list_workflows(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
+    let list: Vec<Value> = st
+        .db
+        .list_workflows()?
+        .into_iter()
+        .map(|w| json!({"id": w.id, "name": w.name, "active": w.active, "nodeCount": w.nodes.len(), "createdAt": w.created_at, "updatedAt": w.updated_at}))
+        .collect();
+    Ok(Json(json!(list)))
+}
+
+async fn get_workflow(State(st): State<S>, _auth: AuthUser, Path(id): Path<String>) -> R<Json<Workflow>> {
+    Ok(Json(st.db.get_workflow(&id)?.ok_or_else(not_found)?))
+}
+
+/// Validation required before a workflow can be active.
+fn validate_activation(st: &AppState, wf: &Workflow) -> R<()> {
+    let triggers: Vec<_> = wf.nodes.iter().filter(|n| !n.disabled && (n.node_type == "webhook" || n.node_type == "schedule")).collect();
+    if triggers.is_empty() {
+        return Err(bad("an active workflow needs an enabled Webhook or Schedule trigger"));
+    }
+    let others = st.db.list_workflows()?;
+    for n in triggers {
+        let p = |k: &str| n.parameters.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if n.node_type == "schedule" {
+            let expr = nodes::normalize_cron(&p("cron"));
+            expr.parse::<cron::Schedule>().map_err(|e| bad(format!("'{}': invalid cron expression: {e}", n.name)))?;
+        } else {
+            let path = p("path").trim_matches('/').to_string();
+            if path.is_empty() || !path.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c)) {
+                return Err(bad(format!("'{}': webhook path must be non-empty and use only letters, digits, - _ /", n.name)));
+            }
+            let auth = n.parameters.get("authentication").and_then(|v| v.as_str()).unwrap_or("headerAuth");
+            if auth == "headerAuth" && p("credentialId").is_empty() {
+                return Err(bad(format!("'{}': select a Header Auth credential (or set authentication to none)", n.name)));
+            }
+            for o in others.iter().filter(|o| o.active && o.id != wf.id) {
+                if o.nodes.iter().any(|on| on.node_type == "webhook" && !on.disabled
+                    && on.parameters.get("path").and_then(|v| v.as_str()).map(|s| s.trim().trim_matches('/')) == Some(path.as_str()))
+                {
+                    return Err(bad(format!("webhook path '{path}' is already used by active workflow '{}'", o.name)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn create_workflow(State(st): State<S>, auth: AuthUser, Json(mut wf): Json<Workflow>) -> R<Json<Workflow>> {
+    wf.id = String::new();
+    wf.active = false;
+    wf.created_at = String::new();
+    wf.validate().map_err(bad)?;
+    st.db.save_workflow(&mut wf)?;
+    st.audit(&auth.user.email, "workflow.create", &wf.id, &wf.name, auth.ip.as_deref());
+    Ok(Json(wf))
+}
+
+async fn update_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(mut wf): Json<Workflow>) -> R<Json<Workflow>> {
+    let existing = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    wf.id = id;
+    wf.created_at = existing.created_at;
+    wf.active = existing.active;
+    wf.validate().map_err(bad)?;
+    if wf.active {
+        validate_activation(&st, &wf)?;
+    }
+    st.db.save_workflow(&mut wf)?;
+    scheduler::sync(st.clone(), &wf);
+    st.audit(&auth.user.email, "workflow.update", &wf.id, &format!("{} ({} nodes)", wf.name, wf.nodes.len()), auth.ip.as_deref());
+    Ok(Json(wf))
+}
+
+async fn delete_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    if !st.db.delete_workflow(&id)? {
+        return Err(not_found());
+    }
+    scheduler::remove(&st, &id);
+    st.audit(&auth.user.email, "workflow.delete", &id, "", auth.ip.as_deref());
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct ActivateReq {
+    active: bool,
+}
+
+async fn activate_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(a): Json<ActivateReq>) -> R<Json<Workflow>> {
+    let mut wf = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    if a.active {
+        validate_activation(&st, &wf)?;
+    }
+    wf.active = a.active;
+    st.db.save_workflow(&mut wf)?;
+    scheduler::sync(st.clone(), &wf);
+    st.audit(&auth.user.email, if a.active { "workflow.activate" } else { "workflow.deactivate" }, &id, &wf.name, auth.ip.as_deref());
+    Ok(Json(wf))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RunReq {
+    /// Optional unsaved version of the workflow from the editor.
+    workflow: Option<Workflow>,
+    start_node: Option<String>,
+}
+
+async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, body: Option<Json<RunReq>>) -> R<Json<Value>> {
+    let saved = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let mut wf = req.workflow.unwrap_or(saved.clone());
+    wf.id = saved.id;
+    wf.validate().map_err(bad)?;
+    let run = RunRequest { workflow: wf, mode: "manual".into(), start_node: req.start_node, trigger_items: None };
+    let actor = format!("{} ({})", auth.user.email, auth.ip.unwrap_or_default());
+    let res = engine::run_and_record(&st, run, &actor).await;
+    Ok(Json(json!(res)))
+}
+
+// ------------------------------------------------------------------ executions
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecQuery {
+    workflow_id: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_executions(State(st): State<S>, _auth: AuthUser, Query(q): Query<ExecQuery>) -> R<Json<Value>> {
+    Ok(Json(json!(st.db.list_executions(q.workflow_id.as_deref(), q.limit.unwrap_or(100).clamp(1, 500))?)))
+}
+
+async fn get_execution(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    let (mut e, data) = st.db.get_execution(&id)?.ok_or_else(not_found)?;
+    e["nodeRuns"] = match data {
+        Some(sealed) => serde_json::from_str(&st.vault.open(&id, &sealed)?).map_err(anyhow::Error::from)?,
+        None => Value::Null,
+    };
+    st.audit(&auth.user.email, "execution.view", &id, "", auth.ip.as_deref());
+    Ok(Json(e))
+}
+
+async fn delete_execution(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    if !st.db.delete_execution(&id)? {
+        return Err(not_found());
+    }
+    st.audit(&auth.user.email, "execution.delete", &id, "", auth.ip.as_deref());
+    Ok(Json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------------ credentials
+
+#[derive(Deserialize)]
+struct CredReq {
+    name: String,
+    #[serde(rename = "type")]
+    ctype: String,
+    data: Map<String, Value>,
+}
+
+fn store_credential(st: &AppState, id: &str, c: &CredReq) -> R<()> {
+    let types = credential_type_list();
+    let def = types.as_array().unwrap().iter().find(|t| t["type"] == c.ctype.as_str()).ok_or_else(|| bad("unknown credential type"))?;
+    if c.name.trim().is_empty() {
+        return Err(bad("name is required"));
+    }
+    // keep only declared fields
+    let mut data = Map::new();
+    for f in def["fields"].as_array().unwrap() {
+        let k = f["name"].as_str().unwrap();
+        data.insert(k.into(), c.data.get(k).cloned().unwrap_or(Value::String(String::new())));
+    }
+    let plain = serde_json::to_vec(&data).map_err(anyhow::Error::from)?;
+    let (nonce, ct) = st.vault.encrypt(id, &plain)?;
+    st.db.insert_credential(id, c.name.trim(), &c.ctype, &nonce, &ct)?;
+    Ok(())
+}
+
+async fn list_credentials(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
+    Ok(Json(json!(st.db.list_credentials()?)))
+}
+
+async fn create_credential(State(st): State<S>, auth: AuthUser, Json(c): Json<CredReq>) -> R<Json<Value>> {
+    let id = uuid::Uuid::new_v4().to_string();
+    store_credential(&st, &id, &c)?;
+    st.audit(&auth.user.email, "credential.create", &id, &format!("{} type={}", c.name, c.ctype), auth.ip.as_deref());
+    Ok(Json(json!({"id": id, "name": c.name, "type": c.ctype})))
+}
+
+async fn update_credential(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(c): Json<CredReq>) -> R<Json<Value>> {
+    st.db.get_credential_raw(&id)?.ok_or_else(not_found)?;
+    store_credential(&st, &id, &c)?;
+    st.audit(&auth.user.email, "credential.update", &id, &c.name, auth.ip.as_deref());
+    Ok(Json(json!({"id": id, "name": c.name, "type": c.ctype})))
+}
+
+async fn delete_credential(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    if !st.db.delete_credential(&id)? {
+        return Err(not_found());
+    }
+    st.audit(&auth.user.email, "credential.delete", &id, "", auth.ip.as_deref());
+    Ok(Json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------------ webhooks
+
+const STRIP_HEADERS: &[&str] = &["authorization", "cookie", "proxy-authorization"];
+
+async fn webhook(
+    State(st): State<S>,
+    ClientIp(ip): ClientIp,
+    method: Method,
+    Path(path): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let path = path.trim_matches('/').to_string();
+    let workflows = match st.db.list_workflows() {
+        Ok(w) => w,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let found = workflows.into_iter().filter(|w| w.active).find_map(|w| {
+        let node = w.nodes.iter().find(|n| {
+            let p = n.parameters.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().trim_matches('/');
+            let m = n.parameters.get("httpMethod").and_then(|v| v.as_str()).unwrap_or("POST");
+            n.node_type == "webhook" && !n.disabled && p == path && (m == "ANY" || m.eq_ignore_ascii_case(method.as_str()))
+        })?;
+        Some((node.clone(), w.clone()))
+    });
+    let (node, wf) = match found {
+        Some(x) => x,
+        None => return ApiError(StatusCode::NOT_FOUND, "webhook not registered".into()).into_response(),
+    };
+
+    // authentication
+    let auth_mode = node.parameters.get("authentication").and_then(|v| v.as_str()).unwrap_or("headerAuth");
+    let mut auth_header_name = String::new();
+    if auth_mode == "headerAuth" {
+        let cred_id = node.parameters.get("credentialId").and_then(|v| v.as_str()).unwrap_or("");
+        let ok = match st.load_credential(cred_id) {
+            Ok((t, data)) if t == "httpHeaderAuth" => {
+                auth_header_name = data["name"].as_str().unwrap_or("").to_lowercase();
+                let expected = data["value"].as_str().unwrap_or("");
+                let got = headers.get(&auth_header_name).and_then(|v| v.to_str().ok()).unwrap_or("");
+                !expected.is_empty() && crypto::constant_time_eq(expected.as_bytes(), got.as_bytes())
+            }
+            _ => false,
+        };
+        if !ok {
+            st.audit("webhook", "webhook.auth_failed", &wf.id, &format!("path={path}"), ip.as_deref());
+            return ApiError(StatusCode::UNAUTHORIZED, "unauthorized".into()).into_response();
+        }
+    }
+
+    let hdrs: Map<String, Value> = headers
+        .iter()
+        .filter(|(k, _)| !STRIP_HEADERS.contains(&k.as_str()) && k.as_str() != auth_header_name)
+        .map(|(k, v)| (k.to_string(), Value::String(v.to_str().unwrap_or("").to_string())))
+        .collect();
+    let query: HashMap<String, String> = uri
+        .query()
+        .map(|q| q.split('&').filter_map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            Some((url_decode(k), url_decode(v)))
+        }).collect())
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&body).to_string();
+    let body_json: Value = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
+    let item = json!({ "headers": hdrs, "query": query, "body": body_json, "method": method.as_str(), "path": path });
+
+    let actor = format!("webhook ({})", ip.unwrap_or_default());
+    let req = RunRequest { workflow: wf, mode: "webhook".into(), start_node: Some(node.id.clone()), trigger_items: Some(vec![item]) };
+    let respond = node.parameters.get("responseMode").and_then(|v| v.as_str()).unwrap_or("lastNode");
+    if respond == "onReceived" {
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            engine::run_and_record(&st2, req, &actor).await;
+        });
+        return (StatusCode::OK, Json(json!({"message": "Workflow started"}))).into_response();
+    }
+    let res = engine::run_and_record(&st, req, &actor).await;
+    if res.status != "success" {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "workflow execution failed", "executionId": res.execution_id}))).into_response();
+    }
+    let out = if res.last_output.len() == 1 { res.last_output[0].clone() } else { json!(res.last_output) };
+    (StatusCode::OK, Json(out)).into_response()
+}
+
+fn url_decode(s: &str) -> String {
+    let s = s.replace('+', " ");
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}

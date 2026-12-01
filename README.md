@@ -1,0 +1,245 @@
+# n8r — n8n-style workflow automation in Rust
+
+n8r is a self-hosted workflow automation server inspired by [n8n](https://n8n.io), written in Rust.
+It ships as a **single binary** that contains the workflow engine, REST API, webhook listener,
+cron scheduler and a drag-and-drop browser editor.
+
+> **Status:** working MVP. It covers n8n's core loop (build visually → run manually → activate on
+> webhook/schedule → inspect executions) with a small, solid set of nodes. It is not feature-parity
+> with n8n (no 400+ integrations, no JavaScript Code node, no queue mode). See [Roadmap](#roadmap).
+
+---
+
+## Features
+
+| Area | What you get |
+|---|---|
+| Editor | Drag-and-drop canvas, pan/zoom, connect ports, per-node parameter panel, live output inspector, import/export JSON, Ctrl+S |
+| Triggers | Manual, Webhook (`/webhook/<path>`), Schedule (cron, server local time) |
+| Actions | HTTP Request, Edit Fields (Set), If, Merge, Code (sandboxed **Rhai** script), Wait, No-op |
+| Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
+| Storage | Embedded SQLite (WAL) — nothing else to install |
+| Security | Users & roles, Argon2id passwords, lockout, HttpOnly session cookies + CSRF header, **AES-256-GCM encrypted credentials and execution data**, append-only audit log, retention policy, security headers, localhost bind by default |
+
+---
+
+## Quick start — Windows (native)
+
+1. Install Rust: <https://rustup.rs> (choose the default MSVC toolchain; it prompts you to install
+   *Visual Studio Build Tools → Desktop development with C++*, which is required).
+2. In PowerShell, from this folder:
+
+   ```powershell
+   # one-time: create a 32-byte encryption key and keep a copy somewhere safe
+   $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+   $env:N8R_ENCRYPTION_KEY = [Convert]::ToBase64String($b); $env:N8R_ENCRYPTION_KEY
+
+   cargo build --release
+   .\target\release\n8r.exe
+   ```
+
+3. Open <http://127.0.0.1:5678> and create the admin account (first run only).
+
+The release binary is self-contained: copy `target\release\n8r.exe` anywhere. Data lives in
+`.\data\` (override with `N8R_DATA_DIR`). To run it as a Windows service, wrap it with
+[NSSM](https://nssm.cc/) or WinSW and set the environment variables there.
+
+> If `N8R_ENCRYPTION_KEY` is not set, n8r generates `data\encryption.key` on first start and logs a
+> warning. That works, but the key then sits next to the database — prefer the environment variable
+> (or a secrets manager) in production, and **back the key up**: without it, stored credentials and
+> execution history cannot be decrypted.
+
+## Quick start — Docker
+
+```bash
+cp .env.example .env        # then set N8R_ENCRYPTION_KEY (openssl rand -base64 32)
+docker compose up -d --build
+```
+
+The compose file publishes the port on `127.0.0.1` only, runs as a non-root user with a read-only
+root filesystem, drops all capabilities and stores data in the `n8r_data` volume.
+
+---
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `N8R_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` in Docker) |
+| `N8R_PORT` | `5678` | HTTP port |
+| `N8R_DATA_DIR` | `./data` | SQLite DB + generated key file |
+| `N8R_ENCRYPTION_KEY` | *(generated)* | Base64 32-byte key for credentials & execution data |
+| `N8R_ADMIN_EMAIL` / `N8R_ADMIN_PASSWORD` | — | Create the first admin non-interactively |
+| `N8R_SESSION_HOURS` | `8` | Session lifetime |
+| `N8R_SAVE_EXECUTION_DATA` | `all` | `all`, `errors` (only failed runs) or `none` (metadata only) |
+| `N8R_EXECUTION_RETENTION_DAYS` | `30` | Hourly pruning of older executions (`0` = keep forever) |
+| `N8R_MAX_CONCURRENT` | `10` | Max simultaneous executions |
+| `N8R_SECURE_COOKIE` | `false` | Set `true` when served over HTTPS |
+| `N8R_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for client IPs in the audit log |
+| `RUST_LOG` | `info` | Log level |
+
+---
+
+## Using it
+
+### Concepts (same as n8n)
+
+* A **workflow** is a graph of **nodes** joined by **connections**.
+* Data flows as a list of **items** (JSON objects). Most nodes run once per item.
+* An execution starts at one **trigger** node. Nodes run when all their connected inputs have data.
+  If a branch produces no items, nodes downstream of it don't run (a Merge behind an If still runs
+  with whatever arrived).
+* **Execute workflow** in the editor runs the *current, unsaved* canvas from the Manual Trigger
+  (or the first trigger) and shows each node's output. **Active** workflows listen for webhooks and
+  schedules using the *saved* version.
+
+### Nodes
+
+| Node | Notes |
+|---|---|
+| Manual Trigger | Emits the JSON in *Test data* (object or array). |
+| Webhook | `METHOD /webhook/<path>`. Item = `{headers, query, body, method, path}` (auth/cookie headers stripped). **Header Auth is the default** — pick a *Header Auth* credential; requests without the matching header get 401. *Respond*: `lastNode` returns the last node's output as JSON, `onReceived` returns 200 immediately. |
+| Schedule Trigger | 6-field cron (`sec min hour dom month dow`), 5-field also accepted. E.g. `0 0 7 * * Mon-Fri`. |
+| HTTP Request | Per item. Method, URL, headers, query, body (`json`/`form`/`raw`), optional credential (Header, Basic, Bearer), timeout, *Include status & headers*, *Continue on fail*. JSON arrays in responses are split into items. |
+| Edit Fields (Set) | Add/overwrite fields; dotted names (`patient.mrn`) create nested objects; *Keep only set fields*. |
+| If | `equals, notEquals, contains, notContains, startsWith, endsWith, gt, gte, lt, lte, isEmpty, isNotEmpty, regex, isTrue, isFalse`. Outputs **true** / **false**. |
+| Merge | Two inputs. `append` or `combineByPosition`. |
+| Code (Rhai) | Runs a [Rhai](https://rhai.rs/book/) script once with `items` (array of maps); return an array. Sandboxed: no file/network access, operation & size limits, `print` output discarded. |
+| Wait | Sleep 0–3600 s. |
+| No Operation | Pass-through. |
+
+Any node can be **disabled** (it passes its input through).
+
+### Expressions
+
+Any parameter value can contain `{{ … }}`:
+
+```text
+{{ $json.email }}                       current item field
+{{ $json["first name"] }}               keys with spaces
+{{ $json.items[0].id }}                 arrays
+{{ $node["HTTP Request"].json.token }}  first item output by another node
+{{ $node["HTTP Request"].all }}         all items output by another node
+{{ $json.qty * $json.price }}           arithmetic (Rhai)
+{{ "Dear " + $json.name }}              string building
+{{ $now }}  {{ $today }}  {{ $itemIndex }}  {{ $execution.id }}  {{ $workflow.name }}
+```
+
+A parameter that is *only* one expression keeps its JSON type (number, object, …); mixed text is
+interpolated into a string.
+
+### Code node example
+
+```rust
+// add a full name and drop items without an email
+let out = [];
+for it in items {
+    if it.email != () && it.email != "" {
+        it.full_name = it.first + " " + it.last;
+        out.push(it);
+    }
+}
+out
+```
+
+### REST API
+
+All `/api/*` routes (except `/api/health`, `/api/setup`, `/api/auth/login`) need a session.
+Scripts can log in with `"returnToken": true` and then send `Authorization: Bearer <token>`:
+
+```bash
+TOKEN=$(curl -s -X POST http://127.0.0.1:5678/api/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.org","password":"…","returnToken":true}' | jq -r .token)
+
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:5678/api/workflows
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d @examples/webhook-if-set.json http://127.0.0.1:5678/api/workflows
+```
+
+| Method & path | Purpose |
+|---|---|
+| `GET/POST /api/workflows`, `GET/PUT/DELETE /api/workflows/{id}` | CRUD |
+| `POST /api/workflows/{id}/activate` `{"active":true}` | (De)activate (validates triggers) |
+| `POST /api/workflows/{id}/run` `{"workflow"?:…,"startNode"?:…}` | Manual execution |
+| `GET /api/executions?workflowId=&limit=`, `GET/DELETE /api/executions/{id}` | History |
+| `GET/POST /api/credentials`, `PUT/DELETE /api/credentials/{id}` | Secrets are write-only |
+| `GET /api/node-types`, `GET /api/credential-types` | Metadata |
+| `GET/POST /api/users`, `POST /api/users/{id}/disable` | Admin only |
+| `GET /api/audit?limit=&before=` | Admin only |
+
+---
+
+## Security notes for PHI / HIPAA environments
+
+n8r was built with PHI in mind, but **software alone does not make a deployment HIPAA compliant**.
+What n8r provides, and what you still need to do:
+
+**Built in**
+
+* Authentication on the editor and API (Argon2id hashes, 12+ char passwords with 3 character
+  classes, 5-attempt / 15-minute lockout, sessions stored only as SHA-256 hashes, revoked on
+  password change or user disable).
+* Roles: `admin` (users, audit log) and `member`.
+* Credentials **and execution data** (the item payloads, which is where PHI usually lands) are
+  encrypted at rest with AES-256-GCM, each bound to its record id.
+* Credential secrets are never returned by the API or shown in the UI.
+* Append-only audit log (DB trigger blocks updates) of logins/failures, user changes, workflow
+  create/update/activate/delete, credential create/update/delete/use, execution start/finish/view/
+  delete, webhook auth failures and retention pruning.
+* Configurable data minimisation (`N8R_SAVE_EXECUTION_DATA=errors|none`) and retention.
+* Webhooks default to header authentication; `Authorization`/`Cookie` headers are never stored.
+* Errors returned to webhook callers don't include data; internal errors are logged without payloads;
+  Code-node `print` output is discarded.
+* HttpOnly + SameSite=Strict cookies, CSRF header check, CSP / X-Frame-Options / nosniff /
+  no-referrer headers, `Cache-Control: no-store` on the API, 4 MB body limit, localhost bind.
+
+**Your responsibility**
+
+* Serve it over **HTTPS** (IIS ARR, Caddy, nginx, Traefik…) and set `N8R_SECURE_COOKIE=true`.
+  Don't expose port 5678 directly.
+* Keep the encryption key in a secrets manager and back it up separately from the database.
+  Use full-disk encryption (BitLocker) on the host as well — the SQLite file still holds workflow
+  definitions, execution metadata and the audit log in plaintext.
+* Only send PHI to third-party APIs you have a **BAA** with. The HTTP Request node can reach any URL
+  the server can reach — restrict outbound traffic with your firewall if needed.
+* Back up `data/` regularly and test restores; review the audit log; disable departed users.
+* Have your security/compliance team review the deployment before production PHI use.
+
+---
+
+## Project layout
+
+```
+src/
+  main.rs       config, startup, shared state
+  api.rs        REST API, auth extractor, webhooks, static UI
+  engine.rs     graph executor + execution recording
+  nodes.rs      node definitions (UI schema) and implementations
+  expr.rs       {{ expression }} resolver (fast path + sandboxed Rhai)
+  scheduler.rs  cron triggers, retention/housekeeping
+  db.rs         SQLite schema & queries
+  crypto.rs     AES-GCM vault, Argon2 passwords, tokens
+web/            index.html, app.js, style.css (embedded into the binary)
+examples/       importable workflow JSON
+```
+
+Run the tests with `cargo test`.
+
+## Adding a node
+
+1. Add its description (type, inputs, outputs, parameters) to `descriptions()` in `src/nodes.rs`.
+2. Add a match arm in `nodes::execute` returning one `Vec<Item>` per output.
+   Use `ctx.param("name", &item, idx)` to read parameters with expressions resolved.
+
+The editor builds the parameter form from the description automatically.
+
+## Roadmap
+
+Ideas for next steps: more integrations (SMTP/email, Slack/Teams, SQL databases, SFTP, FHIR/HL7),
+Switch / Loop / Split-in-batches nodes, error workflows, retry-on-fail, pinned test data,
+workflow versioning, SSO (OIDC/SAML), API keys, queue mode with multiple workers.
+
+## License
+
+MIT

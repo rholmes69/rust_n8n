@@ -1,0 +1,26 @@
+{
+  "name": "Example: webhook → if → set",
+  "nodes": [
+    { "id": "n1", "name": "Webhook", "type": "webhook", "position": [80, 220],
+      "parameters": { "path": "example", "httpMethod": "POST", "authentication": "none", "responseMode": "lastNode" } },
+    { "id": "n2", "name": "Manual Trigger", "type": "manualTrigger", "position": [80, 80],
+      "parameters": { "testData": "[{\"body\": {\"priority\": \"high\", \"ticket\": 42}}]" } },
+    { "id": "n3", "name": "Is high priority?", "type": "if", "position": [360, 150],
+      "parameters": { "value1": "{{ $json.body.priority }}", "operation": "equals", "value2": "high" } },
+    { "id": "n4", "name": "Escalate", "type": "set", "position": [640, 60],
+      "parameters": { "keepOnlySet": true, "fields": [
+        { "name": "ticket", "value": "{{ $json.body.ticket }}" },
+        { "name": "action", "value": "page on-call" },
+        { "name": "at", "value": "{{ $now }}" } ] } },
+    { "id": "n5", "name": "Queue", "type": "set", "position": [640, 240],
+      "parameters": { "keepOnlySet": true, "fields": [
+        { "name": "ticket", "value": "{{ $json.body.ticket }}" },
+        { "name": "action", "value": "queue for business hours" } ] } }
+  ],
+  "connections": [
+    { "source": "n1", "sourceOutput": 0, "target": "n3", "targetInput": 0 },
+    { "source": "n2", "sourceOutput": 0, "target": "n3", "targetInput": 0 },
+    { "source": "n3", "sourceOutput": 0, "target": "n4", "targetInput": 0 },
+    { "source": "n3", "sourceOutput": 1, "target": "n5", "targetInput": 0 }
+  ]
+}

@@ -1,0 +1,543 @@
+//! Built-in node types: their UI descriptions and their execution logic.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Map, Value};
+
+use crate::expr::{self, ExprCtx};
+use crate::models::{Items, Node, Workflow};
+use crate::AppState;
+
+// ------------------------------------------------------------------ descriptions
+
+pub fn descriptions() -> &'static Vec<Value> {
+    static D: OnceLock<Vec<Value>> = OnceLock::new();
+    D.get_or_init(|| {
+        vec![
+            json!({
+                "type": "manualTrigger", "displayName": "Manual Trigger", "group": "trigger", "color": "#ff6d5a",
+                "description": "Starts the workflow when you click 'Execute workflow'.",
+                "inputs": 0, "outputs": ["main"],
+                "parameters": [
+                    {"name": "testData", "label": "Test data (JSON object or array)", "kind": "json", "default": "[{}]"}
+                ]
+            }),
+            json!({
+                "type": "webhook", "displayName": "Webhook", "group": "trigger", "color": "#885577",
+                "description": "Starts the workflow when an HTTP request hits /webhook/<path>. Workflow must be active.",
+                "inputs": 0, "outputs": ["main"],
+                "parameters": [
+                    {"name": "path", "label": "Path", "kind": "string", "default": "", "placeholder": "my-hook"},
+                    {"name": "httpMethod", "label": "HTTP method", "kind": "options", "default": "POST", "options": ["GET","POST","PUT","PATCH","DELETE","ANY"]},
+                    {"name": "authentication", "label": "Authentication", "kind": "options", "default": "headerAuth", "options": ["headerAuth","none"],
+                     "help": "headerAuth requires the request to carry the header defined in the selected Header Auth credential."},
+                    {"name": "credentialId", "label": "Header Auth credential", "kind": "credential", "credentialType": "httpHeaderAuth", "default": ""},
+                    {"name": "responseMode", "label": "Respond", "kind": "options", "default": "lastNode", "options": ["lastNode","onReceived"]}
+                ]
+            }),
+            json!({
+                "type": "schedule", "displayName": "Schedule Trigger", "group": "trigger", "color": "#31c49f",
+                "description": "Runs the workflow on a cron schedule (server local time). Workflow must be active.",
+                "inputs": 0, "outputs": ["main"],
+                "parameters": [
+                    {"name": "cron", "label": "Cron expression", "kind": "string", "default": "0 */15 * * * *",
+                     "help": "6 fields: sec min hour day-of-month month day-of-week. 5-field expressions are accepted (seconds = 0)."}
+                ]
+            }),
+            json!({
+                "type": "httpRequest", "displayName": "HTTP Request", "group": "action", "color": "#2200dd",
+                "description": "Makes an HTTP request for each incoming item.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "method", "label": "Method", "kind": "options", "default": "GET", "options": ["GET","POST","PUT","PATCH","DELETE","HEAD"]},
+                    {"name": "url", "label": "URL", "kind": "string", "default": "", "placeholder": "https://api.example.com/items/{{ $json.id }}"},
+                    {"name": "credentialId", "label": "Credential (optional)", "kind": "credential", "default": ""},
+                    {"name": "headers", "label": "Headers", "kind": "fields", "default": []},
+                    {"name": "query", "label": "Query parameters", "kind": "fields", "default": []},
+                    {"name": "bodyType", "label": "Body type", "kind": "options", "default": "none", "options": ["none","json","form","raw"]},
+                    {"name": "body", "label": "Body", "kind": "json", "default": "", "help": "For json: a JSON document (expressions allowed). For form: JSON object of fields."},
+                    {"name": "fullResponse", "label": "Include status & headers", "kind": "boolean", "default": false},
+                    {"name": "timeout", "label": "Timeout (seconds)", "kind": "number", "default": 30},
+                    {"name": "continueOnFail", "label": "Continue on fail", "kind": "boolean", "default": false}
+                ]
+            }),
+            json!({
+                "type": "set", "displayName": "Edit Fields (Set)", "group": "action", "color": "#0000ff",
+                "description": "Sets or overwrites fields on every item. Dotted names create nested objects.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "fields", "label": "Fields", "kind": "fields", "default": []},
+                    {"name": "keepOnlySet", "label": "Keep only set fields", "kind": "boolean", "default": false}
+                ]
+            }),
+            json!({
+                "type": "if", "displayName": "If", "group": "action", "color": "#408000",
+                "description": "Routes each item to 'true' or 'false' depending on a condition.",
+                "inputs": 1, "outputs": ["true", "false"],
+                "parameters": [
+                    {"name": "value1", "label": "Value 1", "kind": "string", "default": "", "placeholder": "{{ $json.status }}"},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "equals",
+                     "options": ["equals","notEquals","contains","notContains","startsWith","endsWith","gt","gte","lt","lte","isEmpty","isNotEmpty","regex","isTrue","isFalse"]},
+                    {"name": "value2", "label": "Value 2", "kind": "string", "default": ""}
+                ]
+            }),
+            json!({
+                "type": "code", "displayName": "Code (Rhai)", "group": "action", "color": "#ff9922",
+                "description": "Runs a sandboxed Rhai script once over all items. `items` is an array of maps; return an array (or a single map).",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "code", "label": "Script", "kind": "code",
+                     "default": "// `items` is an array of maps (one per incoming item).\n// Modify by index, then return the array.\nfor i in 0..items.len() {\n    items[i].processed = true;\n}\nitems"}
+                ]
+            }),
+            json!({
+                "type": "merge", "displayName": "Merge", "group": "action", "color": "#00bbcc",
+                "description": "Combines the items of two inputs.",
+                "inputs": 2, "outputs": ["main"],
+                "parameters": [
+                    {"name": "mode", "label": "Mode", "kind": "options", "default": "append", "options": ["append","combineByPosition"]}
+                ]
+            }),
+            json!({
+                "type": "wait", "displayName": "Wait", "group": "action", "color": "#804050",
+                "description": "Pauses execution for a number of seconds (max 3600).",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "seconds", "label": "Seconds", "kind": "number", "default": 1}
+                ]
+            }),
+            json!({
+                "type": "noOp", "displayName": "No Operation", "group": "action", "color": "#b0b0b0",
+                "description": "Passes items through unchanged.",
+                "inputs": 1, "outputs": ["main"], "parameters": []
+            }),
+        ]
+    })
+}
+
+pub fn describe(node_type: &str) -> Option<&'static Value> {
+    descriptions().iter().find(|d| d["type"] == node_type)
+}
+
+pub fn is_trigger(node_type: &str) -> bool {
+    describe(node_type).map(|d| d["group"] == "trigger").unwrap_or(false)
+}
+
+pub fn output_count(node_type: &str) -> usize {
+    describe(node_type).and_then(|d| d["outputs"].as_array()).map(|a| a.len()).unwrap_or(1)
+}
+
+// ------------------------------------------------------------------ context
+
+pub struct NodeCtx<'a> {
+    pub node: &'a Node,
+    pub workflow: &'a Workflow,
+    pub execution_id: &'a str,
+    pub node_outputs: &'a HashMap<String, Items>,
+    pub state: &'a AppState,
+}
+
+impl<'a> NodeCtx<'a> {
+    /// Raw (unresolved) parameter, falling back to the declared default.
+    pub fn raw(&self, name: &str) -> Value {
+        if let Some(v) = self.node.parameters.get(name) {
+            return v.clone();
+        }
+        describe(&self.node.node_type)
+            .and_then(|d| d["parameters"].as_array())
+            .and_then(|ps| ps.iter().find(|p| p["name"] == name))
+            .map(|p| p["default"].clone())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Parameter with `{{ }}` expressions resolved against `item`.
+    pub fn param(&self, name: &str, item: &Value, idx: usize) -> Result<Value> {
+        let ctx = ExprCtx {
+            item,
+            item_index: idx,
+            node_outputs: self.node_outputs,
+            execution_id: self.execution_id,
+            workflow_id: &self.workflow.id,
+            workflow_name: &self.workflow.name,
+        };
+        expr::resolve_value(&self.raw(name), &ctx).with_context(|| format!("parameter '{name}'"))
+    }
+
+    pub fn param_str(&self, name: &str, item: &Value, idx: usize) -> Result<String> {
+        Ok(expr::value_to_string(&self.param(name, item, idx)?))
+    }
+
+    pub fn param_bool(&self, name: &str) -> bool {
+        match self.raw(name) {
+            Value::Bool(b) => b,
+            Value::String(s) => s == "true",
+            _ => false,
+        }
+    }
+
+    pub fn param_f64(&self, name: &str, item: &Value, idx: usize) -> Result<f64> {
+        let v = self.param(name, item, idx)?;
+        to_f64(&v).ok_or_else(|| anyhow!("parameter '{name}' must be a number"))
+    }
+}
+
+fn to_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+/// Parse a JSON-ish parameter: may already be JSON, or a string containing JSON.
+fn parse_json_param(v: Value) -> Result<Value> {
+    match v {
+        Value::String(s) if s.trim().is_empty() => Ok(Value::Null),
+        Value::String(s) => serde_json::from_str(&s).map_err(|e| anyhow!("invalid JSON: {e}")),
+        other => Ok(other),
+    }
+}
+
+fn to_items(v: Value) -> Items {
+    match v {
+        Value::Array(a) => a.into_iter().map(wrap_item).collect(),
+        Value::Null => vec![],
+        other => vec![wrap_item(other)],
+    }
+}
+
+fn wrap_item(v: Value) -> Value {
+    if v.is_object() { v } else { json!({ "value": v }) }
+}
+
+// ------------------------------------------------------------------ execution
+
+pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<Items>> {
+    let input = if inputs.is_empty() { vec![] } else { inputs.remove(0) };
+    match ctx.node.node_type.as_str() {
+        "manualTrigger" => {
+            if !input.is_empty() {
+                return Ok(vec![input]);
+            }
+            let data = parse_json_param(ctx.raw("testData"))?;
+            let items = to_items(data);
+            Ok(vec![if items.is_empty() { vec![json!({})] } else { items }])
+        }
+        "webhook" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
+        "schedule" => Ok(vec![if input.is_empty() {
+            vec![json!({ "timestamp": chrono::Local::now().to_rfc3339() })]
+        } else {
+            input
+        }]),
+        "noOp" => Ok(vec![input]),
+        "wait" => {
+            let first = input.first().cloned().unwrap_or(json!({}));
+            let secs = ctx.param_f64("seconds", &first, 0)?.clamp(0.0, 3600.0);
+            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+            Ok(vec![input])
+        }
+        "set" => exec_set(ctx, input).map(|i| vec![i]),
+        "if" => exec_if(ctx, input),
+        "merge" => {
+            let second = if inputs.is_empty() { vec![] } else { inputs.remove(0) };
+            exec_merge(ctx, input, second).map(|i| vec![i])
+        }
+        "code" => exec_code(ctx, input).await.map(|i| vec![i]),
+        "httpRequest" => exec_http(ctx, input).await.map(|i| vec![i]),
+        other => bail!("node type '{other}' is not executable"),
+    }
+}
+
+fn set_path(target: &mut Value, path: &str, val: Value) {
+    let mut cur = target;
+    let parts: Vec<&str> = path.split('.').collect();
+    for (i, p) in parts.iter().enumerate() {
+        if !cur.is_object() {
+            *cur = Value::Object(Map::new());
+        }
+        let obj = cur.as_object_mut().unwrap();
+        if i == parts.len() - 1 {
+            obj.insert(p.to_string(), val);
+            return;
+        }
+        cur = obj.entry(p.to_string()).or_insert_with(|| Value::Object(Map::new()));
+    }
+}
+
+fn exec_set(ctx: &NodeCtx, input: Items) -> Result<Items> {
+    let keep_only = ctx.param_bool("keepOnlySet");
+    let fields = ctx.raw("fields");
+    let fields = fields.as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(input.len());
+    for (idx, item) in input.iter().enumerate() {
+        let mut new_item = if keep_only { json!({}) } else { item.clone() };
+        for f in &fields {
+            let name = f["name"].as_str().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            let ectx = ExprCtx {
+                item,
+                item_index: idx,
+                node_outputs: ctx.node_outputs,
+                execution_id: ctx.execution_id,
+                workflow_id: &ctx.workflow.id,
+                workflow_name: &ctx.workflow.name,
+            };
+            let val = expr::resolve_value(&f["value"], &ectx).with_context(|| format!("field '{name}'"))?;
+            set_path(&mut new_item, name, val);
+        }
+        out.push(new_item);
+    }
+    Ok(out)
+}
+
+fn loose_eq(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(x), Some(y)) = (to_f64(a), to_f64(b)) {
+        if !(a.is_boolean() || b.is_boolean()) {
+            return x == y;
+        }
+    }
+    expr::value_to_string(a) == expr::value_to_string(b)
+}
+
+fn is_empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+pub fn compare(op: &str, a: &Value, b: &Value) -> Result<bool> {
+    let sa = expr::value_to_string(a);
+    let sb = expr::value_to_string(b);
+    let num = || -> Result<(f64, f64)> {
+        Ok((
+            to_f64(a).ok_or_else(|| anyhow!("'{sa}' is not a number"))?,
+            to_f64(b).ok_or_else(|| anyhow!("'{sb}' is not a number"))?,
+        ))
+    };
+    Ok(match op {
+        "equals" => loose_eq(a, b),
+        "notEquals" => !loose_eq(a, b),
+        "contains" => match a {
+            Value::Array(arr) => arr.iter().any(|x| loose_eq(x, b)),
+            _ => sa.contains(&sb),
+        },
+        "notContains" => !compare("contains", a, b)?,
+        "startsWith" => sa.starts_with(&sb),
+        "endsWith" => sa.ends_with(&sb),
+        "gt" => { let (x, y) = num()?; x > y }
+        "gte" => { let (x, y) = num()?; x >= y }
+        "lt" => { let (x, y) = num()?; x < y }
+        "lte" => { let (x, y) = num()?; x <= y }
+        "isEmpty" => is_empty(a),
+        "isNotEmpty" => !is_empty(a),
+        "regex" => regex::Regex::new(&sb).map_err(|e| anyhow!("bad regex: {e}"))?.is_match(&sa),
+        "isTrue" => matches!(a, Value::Bool(true)) || sa == "true",
+        "isFalse" => matches!(a, Value::Bool(false)) || sa == "false",
+        other => bail!("unknown operation '{other}'"),
+    })
+}
+
+fn exec_if(ctx: &NodeCtx, input: Items) -> Result<Vec<Items>> {
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let (mut t, mut f) = (vec![], vec![]);
+    for (idx, item) in input.into_iter().enumerate() {
+        let a = ctx.param("value1", &item, idx)?;
+        let b = ctx.param("value2", &item, idx)?;
+        if compare(&op, &a, &b)? { t.push(item) } else { f.push(item) }
+    }
+    Ok(vec![t, f])
+}
+
+fn exec_merge(ctx: &NodeCtx, a: Items, b: Items) -> Result<Items> {
+    let mode = expr::value_to_string(&ctx.raw("mode"));
+    Ok(match mode.as_str() {
+        "combineByPosition" => {
+            let n = a.len().max(b.len());
+            (0..n)
+                .map(|i| {
+                    let mut base = a.get(i).cloned().unwrap_or(json!({}));
+                    if let (Some(obj), Some(Value::Object(other))) = (base.as_object_mut(), b.get(i)) {
+                        for (k, v) in other {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                    base
+                })
+                .collect()
+        }
+        _ => a.into_iter().chain(b).collect(),
+    })
+}
+
+async fn exec_code(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let code = expr::value_to_string(&ctx.raw("code"));
+    let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let mut engine = expr::sandboxed_engine();
+        engine.set_max_operations(5_000_000);
+        engine.on_print(|_| {}); // never leak data into server logs
+        engine.on_debug(|_, _, _| {});
+        let mut scope = rhai::Scope::new();
+        scope.push_dynamic("items", rhai::serde::to_dynamic(&input).map_err(|e| anyhow!("{e}"))?);
+        let out: rhai::Dynamic = engine.eval_with_scope(&mut scope, &code).map_err(|e| anyhow!("script error: {e}"))?;
+        if out.is_unit() {
+            return Ok(Value::Null);
+        }
+        rhai::serde::from_dynamic(&out).map_err(|e| anyhow!("script result is not JSON-compatible: {e}"))
+    })
+    .await??;
+    Ok(to_items(res))
+}
+
+async fn exec_http(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let input = if input.is_empty() { vec![json!({})] } else { input };
+    let cred_id = expr::value_to_string(&ctx.raw("credentialId"));
+    let credential = if cred_id.is_empty() {
+        None
+    } else {
+        Some(ctx.state.load_credential(&cred_id).context("loading credential")?)
+    };
+    let continue_on_fail = ctx.param_bool("continueOnFail");
+    let full = ctx.param_bool("fullResponse");
+    let mut out = vec![];
+    for (idx, item) in input.iter().enumerate() {
+        match http_one(ctx, item, idx, credential.as_ref(), full).await {
+            Ok(items) => out.extend(items),
+            Err(e) if continue_on_fail => out.push(json!({ "error": format!("{e:#}") })),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+async fn http_one(ctx: &NodeCtx<'_>, item: &Value, idx: usize, cred: Option<&(String, Value)>, full: bool) -> Result<Items> {
+    let method = ctx.param_str("method", item, idx)?.to_uppercase();
+    let url = ctx.param_str("url", item, idx)?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        bail!("URL must start with http:// or https://");
+    }
+    let method = reqwest::Method::from_bytes(method.as_bytes())?;
+    let timeout = ctx.param_f64("timeout", item, idx).unwrap_or(30.0).clamp(1.0, 600.0);
+    let mut req = ctx.state.http.request(method, &url).timeout(Duration::from_secs_f64(timeout));
+
+    for (key, list) in [("headers", true), ("query", false)] {
+        if let Value::Array(fields) = ctx.param(key, item, idx)? {
+            let pairs: Vec<(String, String)> = fields
+                .iter()
+                .filter_map(|f| {
+                    let n = f["name"].as_str()?.trim().to_string();
+                    (!n.is_empty()).then(|| (n, expr::value_to_string(&f["value"])))
+                })
+                .collect();
+            if list {
+                for (n, v) in pairs {
+                    req = req.header(n, v);
+                }
+            } else {
+                req = req.query(&pairs);
+            }
+        }
+    }
+
+    if let Some((ctype, data)) = cred {
+        let s = |k: &str| data[k].as_str().unwrap_or("").to_string();
+        req = match ctype.as_str() {
+            "httpHeaderAuth" => req.header(s("name"), s("value")),
+            "httpBasicAuth" => req.basic_auth(s("user"), Some(s("password"))),
+            "bearerToken" => req.bearer_auth(s("token")),
+            other => bail!("credential type '{other}' cannot be used with HTTP Request"),
+        };
+    }
+
+    match expr::value_to_string(&ctx.raw("bodyType")).as_str() {
+        "json" => {
+            let body = parse_json_param(ctx.param("body", item, idx)?)?;
+            req = req.json(&body);
+        }
+        "form" => {
+            let body = parse_json_param(ctx.param("body", item, idx)?)?;
+            let form: Vec<(String, String)> = body
+                .as_object()
+                .ok_or_else(|| anyhow!("form body must be a JSON object"))?
+                .iter()
+                .map(|(k, v)| (k.clone(), expr::value_to_string(v)))
+                .collect();
+            req = req.form(&form);
+        }
+        "raw" => {
+            req = req.body(ctx.param_str("body", item, idx)?);
+        }
+        _ => {}
+    }
+
+    let resp = req.send().await.map_err(|e| anyhow!("request failed: {e}"))?;
+    let status = resp.status();
+    let headers: Map<String, Value> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), Value::String(v.to_str().unwrap_or("").to_string())))
+        .collect();
+    let bytes = resp.bytes().await?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let body: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    if !status.is_success() {
+        bail!("HTTP {} — {}", status.as_u16(), truncate(&expr::value_to_string(&body), 500));
+    }
+    if full {
+        return Ok(vec![json!({ "statusCode": status.as_u16(), "headers": headers, "body": body })]);
+    }
+    Ok(match body {
+        Value::String(s) => vec![json!({ "data": s })],
+        other => to_items(other),
+    })
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+}
+
+/// Normalise a cron expression to the 6/7-field form the `cron` crate expects.
+pub fn normalize_cron(expr: &str) -> String {
+    let fields = expr.split_whitespace().count();
+    if fields == 5 { format!("0 {}", expr.trim()) } else { expr.trim().to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_ops() {
+        assert!(compare("equals", &json!(5), &json!("5")).unwrap());
+        assert!(compare("gt", &json!("10"), &json!(9)).unwrap());
+        assert!(compare("contains", &json!(["a", "b"]), &json!("b")).unwrap());
+        assert!(compare("regex", &json!("abc123"), &json!("^abc\\d+$")).unwrap());
+        assert!(compare("isEmpty", &json!(""), &Value::Null).unwrap());
+        assert!(!compare("equals", &json!(true), &json!(1)).unwrap());
+    }
+
+    #[test]
+    fn set_nested() {
+        let mut v = json!({"a": 1});
+        set_path(&mut v, "b.c.d", json!(2));
+        assert_eq!(v, json!({"a": 1, "b": {"c": {"d": 2}}}));
+    }
+
+    #[test]
+    fn cron_norm() {
+        assert_eq!(normalize_cron("*/5 * * * *"), "0 */5 * * * *");
+        assert!(normalize_cron("*/5 * * * *").parse::<cron::Schedule>().is_ok());
+    }
+}
