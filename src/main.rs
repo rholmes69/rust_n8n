@@ -9,6 +9,7 @@ mod data;
 mod directory;
 mod engine;
 mod expr;
+mod jobs;
 mod healthcare;
 mod messaging;
 mod metrics;
@@ -41,6 +42,9 @@ pub struct Config {
     pub metrics_token: Option<String>,
     /// Local (password) accounts must enrol in MFA before using the app.
     pub require_mfa: bool,
+    /// "main" (web + worker), "web" (no worker) or "worker" (jobs only).
+    pub mode: String,
+    pub webhook_timeout: std::time::Duration,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -65,6 +69,14 @@ impl Config {
             trust_proxy: env_or("N8R_TRUST_PROXY", "false") == "true",
             metrics_token: std::env::var("N8R_METRICS_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| t.len() >= 16),
             require_mfa: env_or("N8R_REQUIRE_MFA", "false") == "true",
+            mode: {
+                let m = env_or("N8R_MODE", "main").to_lowercase();
+                if !["main", "web", "worker"].contains(&m.as_str()) {
+                    return Err(anyhow!("N8R_MODE must be main, web or worker"));
+                }
+                m
+            },
+            webhook_timeout: std::time::Duration::from_secs(env_or("N8R_WEBHOOK_TIMEOUT", "120").parse().context("N8R_WEBHOOK_TIMEOUT")?),
         })
     }
 }
@@ -77,7 +89,9 @@ pub struct AppState {
     /// For node traffic: redirects are followed by `outbound::send`, which checks each hop.
     pub http_no_redirect: reqwest::Client,
     pub syslog: Option<outbound::Syslog>,
-    pub exec_limit: tokio::sync::Semaphore,
+    pub exec_limit: Arc<tokio::sync::Semaphore>,
+    /// Wakes the local job worker when something is enqueued.
+    pub job_notify: tokio::sync::Notify,
     pub schedules: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     pub login_failures: Mutex<HashMap<String, (u32, Instant)>>,
     pub metrics: metrics::Metrics,
@@ -129,7 +143,8 @@ impl AppState {
         Ok(AppState {
             http_no_redirect,
             syslog: outbound::Syslog::from_env(),
-            exec_limit: tokio::sync::Semaphore::new(config.max_concurrent.max(1)),
+            exec_limit: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent.max(1))),
+            job_notify: tokio::sync::Notify::new(),
             config,
             db,
             vault,
@@ -156,6 +171,15 @@ async fn main() -> Result<()> {
     let db = db::Db::open(&config.data_dir.join("n8r.sqlite"))?;
     let state = Arc::new(AppState::build(config.clone(), db)?);
 
+    let worker_id = format!("{}-{}", config.mode, &uuid::Uuid::new_v4().to_string()[..8]);
+    if config.mode == "worker" {
+        tracing::info!("n8r worker {worker_id}: running queued jobs from {} (max {} at a time)", config.data_dir.display(), config.max_concurrent);
+        jobs::start_worker(state.clone(), worker_id, "worker");
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("worker shutting down");
+        return Ok(());
+    }
+
     let orphaned = state.db.mark_orphaned_executions()?;
     if orphaned > 0 {
         tracing::warn!("marked {orphaned} interrupted execution(s) as failed");
@@ -163,6 +187,12 @@ async fn main() -> Result<()> {
     bootstrap_admin(&state)?;
     scheduler::start_all(state.clone());
     scheduler::start_housekeeping(state.clone());
+    if config.mode == "main" {
+        jobs::start_worker(state.clone(), worker_id, "main");
+    } else {
+        jobs::start_reaper(state.clone());
+        tracing::info!("web mode: queued executions run in separate `N8R_MODE=worker` processes");
+    }
 
     let app = api::router(state.clone());
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse().context("bad N8R_HOST/N8R_PORT")?;
@@ -215,6 +245,8 @@ pub fn test_state() -> AppState {
         trust_proxy: false,
         metrics_token: None,
         require_mfa: false,
+        mode: "main".into(),
+        webhook_timeout: std::time::Duration::from_secs(30),
     };
     AppState::build(config, db::Db::open_in_memory().unwrap()).unwrap()
 }

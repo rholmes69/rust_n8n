@@ -773,7 +773,7 @@ impl Session {
                     x => Some(self.wf.nodes[self.find(&x)?].id.clone()),
                 };
                 let pins = engine::load_pins(&self.state, &self.wf.id);
-                let req = RunRequest { workflow: self.wf.clone(), mode: "copilot".into(), start_node: start, trigger_items: None, depth: 0, pins };
+                let req = RunRequest { workflow: self.wf.clone(), mode: "copilot".into(), start_node: start, trigger_items: None, depth: 0, pins, resume: None, persist_waits: false };
                 let res = engine::run_and_record(&self.state, req, &self.actor).await;
                 let runs = serde_json::to_value(&res.node_runs)?;
                 Ok((

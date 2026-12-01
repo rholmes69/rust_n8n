@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::models::{Items, Workflow};
@@ -14,7 +14,7 @@ use crate::AppState;
 
 const MAX_NODE_RUNS: usize = 5_000;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeRun {
     pub node_id: String,
@@ -39,6 +39,22 @@ pub struct RunResult {
     pub node_runs: Vec<NodeRun>,
     pub last_output: Items,
     pub error: Option<String>,
+    /// Set when the run paused at a long Wait: (resume at, RFC 3339; saved state).
+    #[serde(skip)]
+    pub paused: Option<(String, Snapshot)>,
+}
+
+/// Everything needed to continue an execution later (after a long Wait).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Snapshot {
+    pub started_at: String,
+    pub node_runs: Vec<NodeRun>,
+    pub node_outputs: HashMap<String, Items>,
+    pub last_output: Items,
+    pub pending: HashMap<String, Vec<Option<Items>>>,
+    pub queue: Vec<(String, Vec<Items>)>,
+    pub node_state: HashMap<String, Value>,
+    pub runs: usize,
 }
 
 pub struct RunRequest {
@@ -50,7 +66,13 @@ pub struct RunRequest {
     pub depth: usize,
     /// Pinned outputs by node id (used by manual/copilot runs only).
     pub pins: HashMap<String, Items>,
+    /// Continue a paused execution.
+    pub resume: Option<Snapshot>,
+    /// Long Waits pause the execution (saved to the job queue) instead of sleeping.
+    pub persist_waits: bool,
 }
+
+
 
 /// Runs that use pinned data and never trigger error workflows.
 pub fn is_test_mode(mode: &str) -> bool {
@@ -104,28 +126,32 @@ pub fn pick_start(wf: &Workflow, preferred: Option<&str>) -> Result<String> {
         .ok_or_else(|| anyhow!("workflow has no trigger node"))
 }
 
-pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> RunResult {
-    let started_at = chrono::Utc::now().to_rfc3339();
+pub async fn run(state: &AppState, mut req: RunRequest, execution_id: String) -> RunResult {
+    let snap = req.resume.take().unwrap_or_default();
+    let resuming = !snap.started_at.is_empty();
+    let started_at = if resuming { snap.started_at.clone() } else { chrono::Utc::now().to_rfc3339() };
     let wf = &req.workflow;
-    let mut node_runs: Vec<NodeRun> = vec![];
-    let mut node_outputs: HashMap<String, Items> = HashMap::new(); // by node name, first output
-    let mut last_output: Items = vec![];
+    let mut node_runs: Vec<NodeRun> = snap.node_runs;
+    let mut node_outputs: HashMap<String, Items> = snap.node_outputs; // by node name, first output
+    let mut last_output: Items = snap.last_output;
     let mut error: Option<String> = None;
-    let node_state = std::sync::Mutex::new(HashMap::new());
+    let node_state = std::sync::Mutex::new(snap.node_state);
     let vars = load_vars(state);
     let use_pins = is_test_mode(&req.mode);
-
-    let start = match pick_start(wf, req.start_node.as_deref()) {
-        Ok(s) => s,
-        Err(e) => {
-            return finish(execution_id, req.mode, started_at, node_runs, last_output, Some(e.to_string()));
-        }
-    };
+    let mut pause_until: Option<String> = None;
 
     // pending[node_id][input_index] = Some(items) once data arrived
-    let mut pending: HashMap<String, Vec<Option<Items>>> = HashMap::new();
-    let mut queue: VecDeque<(String, Vec<Items>)> = VecDeque::new();
-    queue.push_back((start, vec![req.trigger_items.clone().unwrap_or_default()]));
+    let mut pending: HashMap<String, Vec<Option<Items>>> = snap.pending;
+    let mut queue: VecDeque<(String, Vec<Items>)> = snap.queue.into_iter().collect();
+    if !resuming {
+        let start = match pick_start(wf, req.start_node.as_deref()) {
+            Ok(s) => s,
+            Err(e) => {
+                return finish(execution_id, req.mode, started_at, node_runs, last_output, Some(e.to_string()));
+            }
+        };
+        queue.push_back((start, vec![req.trigger_items.clone().unwrap_or_default()]));
+    }
 
     let connected_inputs = |node_id: &str| -> Vec<usize> {
         let mut v: Vec<usize> = wf.connections.iter().filter(|c| c.target == node_id).map(|c| c.target_input).collect();
@@ -134,8 +160,24 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
         v
     };
 
-    let mut runs = 0usize;
+    let mut runs = snap.runs;
     loop {
+        if let Some(until) = &pause_until {
+            let snapshot = Snapshot {
+                started_at: started_at.clone(),
+                node_runs: node_runs.clone(),
+                node_outputs: node_outputs.clone(),
+                last_output: last_output.clone(),
+                pending: pending.clone(),
+                queue: queue.iter().cloned().collect(),
+                node_state: node_state.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                runs,
+            };
+            let mut r = finish(execution_id, req.mode, started_at, node_runs, last_output, None);
+            r.status = "waiting".into();
+            r.paused = Some((until.clone(), snapshot));
+            return r;
+        }
         let (node_id, inputs) = match queue.pop_front() {
             Some(x) => x,
             None => {
@@ -175,13 +217,31 @@ pub async fn run(state: &AppState, req: RunRequest, execution_id: String) -> Run
             outs[0] = inputs.into_iter().next().unwrap_or_default();
             Ok(outs)
         } else {
-            let ctx = NodeCtx { node, workflow: wf, execution_id: &execution_id, node_outputs: &node_outputs, state, node_state: &node_state, depth: req.depth, vars: &vars };
+            let ctx = NodeCtx {
+                node,
+                workflow: wf,
+                execution_id: &execution_id,
+                node_outputs: &node_outputs,
+                state,
+                node_state: &node_state,
+                depth: req.depth,
+                vars: &vars,
+                persist_waits: req.persist_waits && req.depth == 0,
+            };
             let tries = node.settings.tries();
             let mut attempt = 0;
             let first_input: Items = inputs.first().cloned().unwrap_or_default();
             let r = loop {
                 attempt += 1;
                 match nodes::execute(&ctx, inputs.clone()).await {
+                    Err(e) if e.downcast_ref::<nodes::WaitRequest>().is_some() => {
+                        let until = e.downcast_ref::<nodes::WaitRequest>().unwrap().until.clone();
+                        notice = Some(format!("waiting until {until}"));
+                        pause_until = Some(until);
+                        let mut outs = vec![vec![]; n_out];
+                        outs[0] = first_input.clone();
+                        break Ok(outs);
+                    }
                     Ok(o) => {
                         if attempt > 1 {
                             notice = Some(format!("succeeded on try {attempt} of {tries}"));
@@ -290,6 +350,7 @@ fn finish(id: String, mode: String, started_at: String, node_runs: Vec<NodeRun>,
         node_runs,
         last_output,
         error,
+        paused: None,
     }
 }
 
@@ -298,8 +359,19 @@ pub async fn run_and_record(state: &AppState, req: RunRequest, actor: &str) -> R
     let wf_meta = (req.workflow.id.clone(), req.workflow.name.clone(), req.workflow.settings.error_workflow.clone(), req.mode.clone());
     let res = {
         let _permit = state.exec_limit.acquire().await.expect("semaphore closed");
-        record(state, req, actor).await
+        record_as(state, req, actor, uuid::Uuid::new_v4().to_string(), false).await
     };
+    if res.status == "error" {
+        run_error_workflow(state, &wf_meta, &res).await;
+    }
+    res
+}
+
+/// Runs a queued job (the caller holds a concurrency slot). `resumed` = the
+/// execution record already exists (continuing after a Wait).
+pub async fn run_job(state: &AppState, req: RunRequest, actor: &str, execution_id: String, resumed: bool) -> RunResult {
+    let wf_meta = (req.workflow.id.clone(), req.workflow.name.clone(), req.workflow.settings.error_workflow.clone(), req.mode.clone());
+    let res = record_as(state, req, actor, execution_id, resumed).await;
     if res.status == "error" {
         run_error_workflow(state, &wf_meta, &res).await;
     }
@@ -332,9 +404,9 @@ async fn run_error_workflow(state: &AppState, meta: &(String, String, String, St
         "execution": { "id": res.execution_id, "error": res.error, "lastNode": last_node, "mode": mode, "startedAt": res.started_at },
         "workflow": { "id": wf_id, "name": wf_name },
     });
-    let req = RunRequest { workflow: target, mode: "error".into(), start_node: Some(trigger), trigger_items: Some(vec![item]), depth: 0, pins: HashMap::new() };
+    let req = RunRequest { workflow: target, mode: "error".into(), start_node: Some(trigger), trigger_items: Some(vec![item]), depth: 0, pins: HashMap::new(), resume: None, persist_waits: false };
     let _permit = state.exec_limit.acquire().await.expect("semaphore closed");
-    let r = record(state, req, &format!("error handler for workflow {wf_id}")).await;
+    let r = record_as(state, req, &format!("error handler for workflow {wf_id}"), uuid::Uuid::new_v4().to_string(), false).await;
     if r.status != "success" {
         tracing::warn!("error workflow execution {} failed too", r.execution_id);
     }
@@ -343,20 +415,31 @@ async fn run_error_workflow(state: &AppState, meta: &(String, String, String, St
 /// A sub-workflow run: recorded like any execution, but it doesn't take another
 /// concurrency slot (its parent holds one), so nesting can't deadlock.
 pub fn run_nested<'a>(state: &'a AppState, req: RunRequest, actor: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = RunResult> + Send + 'a>> {
-    Box::pin(record(state, req, actor))
+    Box::pin(record_as(state, req, actor, uuid::Uuid::new_v4().to_string(), false))
 }
 
-async fn record(state: &AppState, req: RunRequest, actor: &str) -> RunResult {
-    let execution_id = uuid::Uuid::new_v4().to_string();
+async fn record_as(state: &AppState, req: RunRequest, actor: &str, execution_id: String, resumed: bool) -> RunResult {
     let wf_id = req.workflow.id.clone();
     let wf_name = req.workflow.name.clone();
     let mode = req.mode.clone();
     let types: HashMap<String, String> = req.workflow.nodes.iter().map(|n| (n.id.clone(), n.node_type.clone())).collect();
     let t0 = std::time::Instant::now();
-    let _ = state.db.insert_execution_start(&execution_id, &wf_id, &wf_name, &mode);
-    state.audit(actor, "execution.start", &wf_id, &format!("mode={mode} execution={execution_id}"), None);
+    if resumed {
+        let _ = state.db.set_execution_status(&execution_id, "running");
+        state.audit(actor, "execution.resume", &wf_id, &format!("execution={execution_id}"), None);
+    } else {
+        let _ = state.db.insert_execution_start(&execution_id, &wf_id, &wf_name, &mode);
+        state.audit(actor, "execution.start", &wf_id, &format!("mode={mode} execution={execution_id}"), None);
+    }
 
     let result = run(state, req, execution_id.clone()).await;
+    if result.status == "waiting" {
+        // keep the progress so far visible; the job queue holds the state to continue from
+        let data = serde_json::to_string(&result.node_runs).ok().and_then(|j| state.vault.seal(&execution_id, &j).ok());
+        let _ = state.db.finish_execution(&execution_id, "waiting", if state.config.save_execution_data == "all" { data.as_deref() } else { None }, None);
+        state.audit(actor, "execution.wait", &wf_id, &format!("execution={execution_id} until={}", result.paused.as_ref().map(|p| p.0.as_str()).unwrap_or("")), None);
+        return result;
+    }
 
     let save_data = match state.config.save_execution_data.as_str() {
         "none" => false,
@@ -426,7 +509,7 @@ mod tests {
             ],
         };
         wf.validate().unwrap();
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default(), resume: None, persist_waits: false }, "e".into()).await;
         assert_eq!(res.status, "success", "{:?}", res.error);
         assert_eq!(res.node_runs.last().unwrap().node_name, "Merge");
         let out = &res.last_output;
@@ -448,7 +531,7 @@ mod tests {
             ],
             connections: vec![conn("Start", 0, "If", 0), conn("If", 0, "Merge", 0), conn("If", 1, "Merge", 1)],
         };
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default(), resume: None, persist_waits: false }, "e".into()).await;
         assert_eq!(res.status, "success");
         assert_eq!(res.node_runs.len(), 3);
     }
@@ -457,7 +540,7 @@ mod tests {
         Workflow { settings: Default::default(), id: uuid::Uuid::new_v4().to_string(), name: "t".into(), active: false, created_at: String::new(), updated_at: String::new(), nodes, connections }
     }
     fn req(wf: Workflow) -> RunRequest {
-        RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }
+        RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default(), resume: None, persist_waits: false }
     }
 
     #[tokio::test]
@@ -526,7 +609,7 @@ mod tests {
         let id = selfish.id.clone();
         selfish.nodes[1].parameters.insert("workflowId".into(), json!(id));
         state.db.save_workflow(&mut selfish).unwrap();
-        let res = run(&state, RunRequest { workflow: selfish, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: selfish, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default(), resume: None, persist_waits: false }, "e".into()).await;
         assert_eq!(res.status, "error");
         assert!(res.error.unwrap().contains("nested more than"));
     }
@@ -610,6 +693,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_waits_pause_and_resume() {
+        let state = crate::test_state();
+        let wf = wf_of(
+            vec![
+                node("Start", "manualTrigger", json!({ "testData": "[{\"a\":1}]" })),
+                node("Wait", "wait", json!({ "seconds": 3600 })),
+                node("After", "set", json!({ "fields": [{ "name": "resumed", "value": "yes" }] })),
+            ],
+            vec![conn("Start", 0, "Wait", 0), conn("Wait", 0, "After", 0)],
+        );
+        let mut r = req(wf.clone());
+        r.mode = "schedule".into();
+        r.persist_waits = true;
+        let res = run(&state, r, "e1".into()).await;
+        assert_eq!(res.status, "waiting");
+        let (until, snap) = res.paused.clone().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&until).is_ok());
+        assert_eq!(snap.queue.len(), 1, "After is queued");
+        // the snapshot survives serialisation (it's stored encrypted in the jobs table)
+        let snap: Snapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        let mut r = req(wf);
+        r.mode = "schedule".into();
+        r.persist_waits = true;
+        r.resume = Some(snap);
+        let res = run(&state, r, "e1".into()).await;
+        assert_eq!(res.status, "success", "{:?}", res.error);
+        assert_eq!(res.last_output, vec![json!({ "a": 1, "resumed": "yes" })]);
+        assert_eq!(res.node_runs.len(), 3, "earlier node runs are kept");
+    }
+
+    #[tokio::test]
     async fn errors_stop_execution() {
         let state = crate::test_state();
         let wf = Workflow { settings: Default::default(),
@@ -617,7 +731,7 @@ mod tests {
             nodes: vec![node("Start", "manualTrigger", json!({})), node("Code", "code", json!({"code": "throw \"boom\""}))],
             connections: vec![conn("Start", 0, "Code", 0)],
         };
-        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default() }, "e".into()).await;
+        let res = run(&state, RunRequest { workflow: wf, mode: "manual".into(), start_node: None, trigger_items: None, depth: 0, pins: Default::default(), resume: None, persist_waits: false }, "e".into()).await;
         assert_eq!(res.status, "error");
         assert!(res.error.unwrap().contains("boom"));
     }

@@ -4,7 +4,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::engine::{self, RunRequest};
 use crate::models::Workflow;
 use crate::nodes;
 use crate::AppState;
@@ -58,10 +57,8 @@ pub fn sync(state: Arc<AppState>, wf: &Workflow) {
                     Ok(Some(w)) if w.active => w,
                     _ => return,
                 };
-                let req = RunRequest { workflow: wf, mode: "schedule".into(), start_node: Some(node_id.clone()), trigger_items: None, depth: 0, pins: Default::default() };
-                let res = engine::run_and_record(&st, req, "scheduler").await;
-                if res.status != "success" {
-                    tracing::warn!("scheduled execution {} of workflow {wf_id} failed", res.execution_id);
+                if let Err(e) = crate::jobs::enqueue(&st, &wf, "schedule", Some(&node_id), None, "scheduler") {
+                    tracing::error!("could not queue scheduled run of workflow {wf_id}: {e}");
                 }
                 // avoid double-firing within the same second
                 tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -134,9 +131,13 @@ async fn hl7_listener(st: Arc<AppState>, wf_id: String, node_id: String, bind: S
                 let (code, text, parsed) = match crate::healthcare::parse_hl7(&raw) {
                     Ok(parsed) => match st2.db.get_workflow(&wf_id2) {
                         Ok(Some(wf)) if wf.active => {
-                            let req = RunRequest { workflow: wf, mode: "hl7".into(), start_node: Some(node_id2.clone()), trigger_items: Some(vec![parsed.clone()]), depth: 0, pins: Default::default() };
-                            let res = engine::run_and_record(&st2, req, &format!("hl7 ({ip})")).await;
-                            if res.status == "success" { ("AA", String::new(), parsed) } else { ("AE", format!("processing failed (execution {})", res.execution_id), parsed) }
+                            let items = vec![parsed.clone()];
+                            match crate::jobs::submit_and_wait(&st2, &wf, "hl7", Some(&node_id2), Some(&items), &format!("hl7 ({ip})"), Duration::from_secs(60)).await {
+                                // still running / waiting: it's safely on the queue, so accept
+                                Ok(r) if r.status != "error" => ("AA", String::new(), parsed),
+                                Ok(r) => ("AE", format!("processing failed (execution {})", r.execution_id.unwrap_or_default()), parsed),
+                                Err(_) => ("AE", "could not queue the message".to_string(), parsed),
+                            }
                         }
                         _ => ("AR", "receiver not active".to_string(), parsed),
                     },
@@ -174,8 +175,7 @@ async fn poll_mail(st: &AppState, wf_id: &str, node_id: &str, key: &str, cred_id
         return Ok(());
     }
     for item in items {
-        let req = RunRequest { workflow: wf.clone(), mode: "email".into(), start_node: Some(node_id.to_string()), trigger_items: Some(vec![item]), depth: 0, pins: Default::default() };
-        engine::run_and_record(st, req, "email-trigger").await;
+        crate::jobs::enqueue(st, &wf, "email", Some(node_id), Some(&vec![item]), "email-trigger")?;
     }
     if let Some(u) = max_uid {
         st.db.set_setting(key, &serde_json::json!({ "uid": u, "validity": validity }).to_string())?;
