@@ -81,6 +81,8 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_COPILOT_API_KEY` / `OPENROUTER_API_KEY` | — | Copilot cloud API key (overrides the stored one) |
 | `N8R_REQUIRE_MFA` | `false` | Password accounts must enrol in two-factor authentication |
 | `N8R_OIDC_*` | — | Single sign-on — see *Single sign-on and two-factor authentication* |
+| `N8R_OUTBOUND_ALLOWLIST` | — | Extra allowed outbound hosts (comma-separated) |
+| `N8R_SYSLOG_ADDR` | — | Forward the audit log: `udp://host:514` or `tcp://host:601` |
 | `N8R_METRICS_TOKEN` | — | Enables `/metrics` for Prometheus (bearer token, 16+ chars) |
 | `N8R_VAR_<KEY>` | — | Sets/overrides the variable `$vars.<KEY>` |
 | `RUST_LOG` | `info` | Log level |
@@ -176,6 +178,25 @@ allowed with `N8R_OIDC_AUTO_CREATE=false`). SSO accounts rely on the identity pr
 Entra ID: register a web app with the redirect URL, add a client secret, and under *Token configuration* add
 the `groups` (or app roles) and `email` claims. The flow uses PKCE, a state cookie bound to the browser, and
 validates the ID token's signature (JWKS), issuer, audience, expiry and nonce.
+
+### Access control, PHI tagging and audit integrity
+
+* **Per-workflow permissions**: the creator of a workflow is its **owner**. In the workflow panel (click empty
+  canvas) → *Sharing*, owners add people or *Everyone* as **editor** (change, run, activate) or **viewer**
+  (read-only; executions visible). Only owners delete or re-share. Admins can do everything. Workflows created
+  before this feature stay open to everyone until an owner shares them. People without access get "not found".
+* **Credential sharing**: credentials belong to their creator; owners can share them as **user** (may reference
+  them in workflows, never see the secret). A workflow can only start using a credential its editor may use.
+* **🛡 Contains PHI tag** (workflow panel): HTTP calls from a PHI-tagged workflow only go to hosts marked
+  *approved for PHI* (e.g. covered by a BAA); the cloud Copilot refuses PHI workflows unless an admin confirms a
+  BAA, and never sees their item values. Tag changes are audited.
+* **Outbound network** (Settings, admins): *Allow any host* or *Only hosts on this list* (`api.example.org`,
+  `*.example.org`), each optionally approved for PHI. Every redirect hop is re-checked; cloud metadata endpoints
+  (169.254.169.254 & co.) are always blocked. `N8R_OUTBOUND_ALLOWLIST=a.org,*.b.org` adds hosts from the environment.
+* **Tamper-evident audit log**: each entry stores a SHA-256 hash covering the previous entry, so editing or
+  deleting rows breaks the chain (the database also refuses UPDATE/DELETE). Settings → *Verify integrity*;
+  *Export CSV/JSON* by date range (exports are audited). `N8R_SYSLOG_ADDR=udp://siem:514` (or `tcp://…`) streams
+  every entry as RFC 5424 to your SIEM. Existing logs are hashed on first start of this version.
 
 ### ✨ AI Copilot
 
@@ -283,7 +304,7 @@ What n8r provides, and what you still need to do:
 * Authentication on the editor and API (optional OIDC single sign-on and TOTP two-factor authentication; Argon2id hashes, 12+ char passwords with 3 character
   classes, 5-attempt / 15-minute lockout, sessions stored only as SHA-256 hashes, revoked on
   password change or user disable).
-* Roles: `admin` (users, audit log) and `member`.
+* Roles: `admin` (users, audit log) and `member`, plus per-workflow owner/editor/viewer and per-credential sharing.
 * Credentials **and execution data** (the item payloads, which is where PHI usually lands) are
   encrypted at rest with AES-256-GCM, each bound to its record id.
 * Credential secrets are never returned by the API or shown in the UI.
@@ -322,6 +343,7 @@ src/
   expr.rs       {{ expression }} resolver (fast path + sandboxed Rhai)
   scheduler.rs  cron triggers, retention/housekeeping
   metrics.rs    Prometheus counters for /metrics
+  outbound.rs   outbound allow-list / PHI host policy, syslog forwarding
   auth.rs       TOTP two-factor authentication and OpenID Connect single sign-on
   copilot.rs    AI Copilot: model loop (Ollama / OpenAI-compatible), workflow-editing tools, redaction
   db.rs         SQLite schema & queries

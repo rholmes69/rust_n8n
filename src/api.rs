@@ -21,6 +21,7 @@ use crate::db::User;
 use crate::engine::{self, RunRequest};
 use crate::models::Workflow;
 use crate::nodes;
+use crate::outbound;
 use crate::scheduler;
 use crate::AppState;
 
@@ -154,6 +155,12 @@ pub fn router(state: S) -> Router {
         .route("/workflows/{id}", get(get_workflow).put(update_workflow).delete(delete_workflow))
         .route("/workflows/{id}/activate", post(activate_workflow))
         .route("/workflows/{id}/run", post(run_workflow))
+        .route("/workflows/{id}/shares", get(get_wf_shares).put(put_wf_shares))
+        .route("/credentials/{id}/shares", get(get_cred_shares).put(put_cred_shares))
+        .route("/users/directory", get(user_directory))
+        .route("/outbound", get(get_outbound).put(put_outbound))
+        .route("/audit/verify", get(verify_audit))
+        .route("/audit/export", get(export_audit))
         .route("/workflows/{id}/versions", get(list_versions))
         .route("/workflows/{id}/versions/{version}", get(get_version))
         .route("/workflows/{id}/versions/{version}/restore", post(restore_version))
@@ -629,20 +636,234 @@ async fn credential_types(_auth: AuthUser) -> Json<Value> {
     Json(credential_type_list())
 }
 
+// ------------------------------------------------------------------ access control
+
+fn rank(role: &str) -> u8 {
+    match role {
+        "owner" => 3,
+        "editor" | "user" => 2,
+        "viewer" => 1,
+        _ => 0,
+    }
+}
+
+/// The caller's role on a workflow (admins are owners of everything).
+/// Workflows the caller can't see answer 404, so their existence isn't revealed.
+fn wf_role(st: &AppState, auth: &AuthUser, wf_id: &str) -> R<String> {
+    if auth.user.role == "admin" {
+        return Ok("owner".into());
+    }
+    st.db.workflow_role(wf_id, &auth.user.id)?.ok_or_else(not_found)
+}
+
+fn need_wf(st: &AppState, auth: &AuthUser, wf_id: &str, min: &str) -> R<String> {
+    let r = wf_role(st, auth, wf_id)?;
+    if rank(&r) < rank(min) {
+        return Err(ApiError(StatusCode::FORBIDDEN, format!("you need {min} access to this workflow (you have {r})")));
+    }
+    Ok(r)
+}
+
+fn cred_role(st: &AppState, auth: &AuthUser, cred_id: &str) -> R<Option<String>> {
+    if auth.user.role == "admin" {
+        return Ok(Some("owner".into()));
+    }
+    Ok(st.db.credential_role(cred_id, &auth.user.id)?)
+}
+
+/// Ids of workflows the caller can see (None = all, for admins).
+fn visible_workflows(st: &AppState, auth: &AuthUser) -> R<Option<std::collections::HashSet<String>>> {
+    if auth.user.role == "admin" {
+        return Ok(None);
+    }
+    let mut set = std::collections::HashSet::new();
+    for w in st.db.list_workflows()? {
+        if st.db.workflow_role(&w.id, &auth.user.id)?.is_some() {
+            set.insert(w.id);
+        }
+    }
+    Ok(Some(set))
+}
+
+fn credential_ids(wf: &Workflow) -> std::collections::HashSet<String> {
+    wf.nodes
+        .iter()
+        .filter_map(|n| n.parameters.get("credentialId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from))
+        .collect()
+}
+
+/// A workflow may only start using credentials the saving user may use.
+fn check_new_credentials(st: &AppState, auth: &AuthUser, wf: &Workflow, before: Option<&Workflow>) -> R<()> {
+    let old = before.map(credential_ids).unwrap_or_default();
+    for id in credential_ids(wf).difference(&old) {
+        if cred_role(st, auth, id)?.is_none() {
+            return Err(ApiError(StatusCode::FORBIDDEN, "the workflow uses a credential that hasn't been shared with you".into()));
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ sharing
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Share {
+    /// a user id, or "*" for everyone
+    user_id: String,
+    role: String,
+}
+
+fn shares_json(st: &AppState, rows: Vec<(String, String)>) -> Value {
+    json!(rows
+        .into_iter()
+        .map(|(u, r)| {
+            let email = if u == "*" { "Everyone".to_string() } else { st.db.user_by_id(&u).ok().flatten().map(|x| x.email).unwrap_or_else(|| "(deleted user)".into()) };
+            json!({ "userId": u, "email": email, "role": r })
+        })
+        .collect::<Vec<_>>())
+}
+
+async fn get_wf_shares(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    let my = need_wf(&st, &auth, &id, "viewer")?;
+    Ok(Json(json!({ "myRole": my, "shares": shares_json(&st, st.db.list_shares("workflow_shares", "workflow_id", &id)?) })))
+}
+
+async fn put_wf_shares(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(shares): Json<Vec<Share>>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "owner")?;
+    validate_shares(&st, &shares, &["owner", "editor", "viewer"])?;
+    if !shares.iter().any(|s| s.role == "owner" && s.user_id != "*") {
+        return Err(bad("a workflow needs at least one owner"));
+    }
+    let rows: Vec<(String, String)> = shares.iter().map(|s| (s.user_id.clone(), s.role.clone())).collect();
+    st.db.set_shares("workflow_shares", "workflow_id", &id, &rows)?;
+    st.audit(&auth.user.email, "workflow.share", &id, &rows.iter().map(|(u, r)| format!("{u}={r}")).collect::<Vec<_>>().join(" "), auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_cred_shares(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    let my = cred_role(&st, &auth, &id)?.ok_or_else(not_found)?;
+    Ok(Json(json!({ "myRole": my, "shares": shares_json(&st, st.db.list_shares("credential_shares", "credential_id", &id)?) })))
+}
+
+async fn put_cred_shares(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(shares): Json<Vec<Share>>) -> R<Json<Value>> {
+    if cred_role(&st, &auth, &id)?.as_deref() != Some("owner") {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the credential's owner can share it".into()));
+    }
+    validate_shares(&st, &shares, &["owner", "user"])?;
+    if !shares.iter().any(|s| s.role == "owner" && s.user_id != "*") {
+        return Err(bad("a credential needs at least one owner"));
+    }
+    let rows: Vec<(String, String)> = shares.iter().map(|s| (s.user_id.clone(), s.role.clone())).collect();
+    st.db.set_shares("credential_shares", "credential_id", &id, &rows)?;
+    st.audit(&auth.user.email, "credential.share", &id, &rows.iter().map(|(u, r)| format!("{u}={r}")).collect::<Vec<_>>().join(" "), auth.ip.as_deref());
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn validate_shares(st: &AppState, shares: &[Share], roles: &[&str]) -> R<()> {
+    for s in shares {
+        if !roles.contains(&s.role.as_str()) {
+            return Err(bad(format!("role must be one of {}", roles.join(", "))));
+        }
+        if s.user_id != "*" && st.db.user_by_id(&s.user_id)?.is_none() {
+            return Err(bad("unknown user"));
+        }
+        if s.user_id == "*" && s.role == "owner" {
+            return Err(bad("everyone can't be an owner"));
+        }
+    }
+    Ok(())
+}
+
+/// Who can be picked in share dialogs (any signed-in user).
+async fn user_directory(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
+    Ok(Json(json!(st.db.list_users()?.into_iter().filter(|u| !u.disabled).map(|u| json!({ "id": u.id, "email": u.email })).collect::<Vec<_>>())))
+}
+
+// ------------------------------------------------------------------ outbound policy, audit export
+
+async fn get_outbound(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
+    Ok(Json(json!(outbound::Policy::load(&st))))
+}
+
+async fn put_outbound(State(st): State<S>, auth: AuthUser, Json(mut p): Json<outbound::Policy>) -> R<Json<Value>> {
+    auth.require_admin()?;
+    p.hosts.retain(|h| h.note != "N8R_OUTBOUND_ALLOWLIST");
+    for h in p.hosts.iter_mut() {
+        h.pattern = h.pattern.trim().to_lowercase();
+    }
+    p.validate().map_err(|e| bad(e.to_string()))?;
+    st.db.set_setting("outbound", &serde_json::to_string(&p).map_err(anyhow::Error::from)?)?;
+    st.audit(
+        &auth.user.email,
+        "outbound.update",
+        "outbound",
+        &format!("mode={} hosts={} phi_hosts={}", p.mode, p.hosts.len(), p.hosts.iter().filter(|h| h.phi).count()),
+        auth.ip.as_deref(),
+    );
+    Ok(Json(json!(outbound::Policy::load(&st))))
+}
+
+async fn verify_audit(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
+    auth.require_admin()?;
+    let (n, broken) = st.db.verify_audit()?;
+    st.audit(&auth.user.email, "audit.verify", "audit_log", &format!("rows={n} ok={}", broken.is_none()), auth.ip.as_deref());
+    Ok(Json(json!({ "ok": broken.is_none(), "rows": n, "brokenAt": broken })))
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    format: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn export_audit(State(st): State<S>, auth: AuthUser, Query(q): Query<ExportQuery>) -> R<Response> {
+    auth.require_admin()?;
+    let from = q.from.unwrap_or_else(|| "0000".into());
+    let to = q.to.map(|t| format!("{t}\u{10FFFF}")).unwrap_or_else(|| "9999".into());
+    let rows = st.db.audit_range(&from, &to)?;
+    let csv = q.format.as_deref() != Some("json");
+    st.audit(&auth.user.email, "audit.export", "audit_log", &format!("rows={} format={}", rows.len(), if csv { "csv" } else { "json" }), auth.ip.as_deref());
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    if !csv {
+        let body = serde_json::to_string_pretty(&rows).map_err(anyhow::Error::from)?;
+        return Ok(([(header::CONTENT_TYPE, "application/json".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"n8r-audit-{stamp}.json\""))], body).into_response());
+    }
+    let cell = |v: &Value| {
+        let s = match v { Value::String(s) => s.clone(), Value::Null => String::new(), o => o.to_string() };
+        // quote, and neutralise spreadsheet formulas
+        let s = if s.starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s };
+        format!("\"{}\"", s.replace('"', "\"\""))
+    };
+    let mut out = String::from("id,ts,actor,action,target,detail,ip,hash\r\n");
+    for r in &rows {
+        let line: Vec<String> = ["id", "ts", "actor", "action", "target", "detail", "ip", "hash"].iter().map(|k| cell(&r[*k])).collect();
+        out.push_str(&line.join(","));
+        out.push_str("\r\n");
+    }
+    Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"n8r-audit-{stamp}.csv\""))], out).into_response())
+}
+
 // ------------------------------------------------------------------ workflows
 
-async fn list_workflows(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
-    let list: Vec<Value> = st
-        .db
-        .list_workflows()?
-        .into_iter()
-        .map(|w| json!({"id": w.id, "name": w.name, "active": w.active, "nodeCount": w.nodes.len(), "createdAt": w.created_at, "updatedAt": w.updated_at}))
-        .collect();
+async fn list_workflows(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
+    let mut list = vec![];
+    for w in st.db.list_workflows()? {
+        let role = if auth.user.role == "admin" { Some("owner".to_string()) } else { st.db.workflow_role(&w.id, &auth.user.id)? };
+        if let Some(role) = role {
+            list.push(json!({"id": w.id, "name": w.name, "active": w.active, "nodeCount": w.nodes.len(), "createdAt": w.created_at,
+                             "updatedAt": w.updated_at, "myRole": role, "containsPhi": w.settings.contains_phi}));
+        }
+    }
     Ok(Json(json!(list)))
 }
 
-async fn get_workflow(State(st): State<S>, _auth: AuthUser, Path(id): Path<String>) -> R<Json<Workflow>> {
-    Ok(Json(st.db.get_workflow(&id)?.ok_or_else(not_found)?))
+async fn get_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    let role = need_wf(&st, &auth, &id, "viewer")?;
+    let wf = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    let mut v = json!(wf);
+    v["myRole"] = json!(role);
+    Ok(Json(v))
 }
 
 /// Validation required before a workflow can be active.
@@ -700,19 +921,26 @@ async fn create_workflow(State(st): State<S>, auth: AuthUser, Json(mut wf): Json
     wf.created_at = String::new();
     wf.validate().map_err(bad)?;
     validate_settings(&st, &wf)?;
+    check_new_credentials(&st, &auth, &wf, None)?;
     st.db.save_workflow(&mut wf)?;
+    st.db.set_shares("workflow_shares", "workflow_id", &wf.id, &[(auth.user.id.clone(), "owner".into())])?;
     st.db.add_version(&wf, &auth.user.email, "created")?;
     st.audit(&auth.user.email, "workflow.create", &wf.id, &wf.name, auth.ip.as_deref());
     Ok(Json(wf))
 }
 
 async fn update_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(mut wf): Json<Workflow>) -> R<Json<Workflow>> {
+    need_wf(&st, &auth, &id, "editor")?;
     let existing = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
+    check_new_credentials(&st, &auth, &wf, Some(&existing))?;
     wf.id = id;
-    wf.created_at = existing.created_at;
+    wf.created_at = existing.created_at.clone();
     wf.active = existing.active;
     wf.validate().map_err(bad)?;
     validate_settings(&st, &wf)?;
+    if existing.settings.contains_phi != wf.settings.contains_phi {
+        st.audit(&auth.user.email, "workflow.phi_tag", &wf.id, if wf.settings.contains_phi { "tagged as containing PHI" } else { "PHI tag removed" }, auth.ip.as_deref());
+    }
     if wf.active {
         validate_activation(&st, &wf)?;
     }
@@ -724,12 +952,14 @@ async fn update_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<Str
 }
 
 async fn delete_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "owner")?;
     if !st.db.delete_workflow(&id)? {
         return Err(not_found());
     }
     scheduler::remove(&st, &id);
     st.db.delete_pins_for(&id)?;
     st.db.delete_versions_for(&id)?;
+    st.db.delete_shares_for("workflow_shares", "workflow_id", &id)?;
     st.audit(&auth.user.email, "workflow.delete", &id, "", auth.ip.as_deref());
     Ok(Json(json!({"ok": true})))
 }
@@ -740,6 +970,7 @@ struct ActivateReq {
 }
 
 async fn activate_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(a): Json<ActivateReq>) -> R<Json<Workflow>> {
+    need_wf(&st, &auth, &id, "editor")?;
     let mut wf = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
     if a.active {
         validate_activation(&st, &wf)?;
@@ -760,9 +991,11 @@ struct RunReq {
 }
 
 async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, body: Option<Json<RunReq>>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "editor")?;
     let saved = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let mut wf = req.workflow.unwrap_or(saved.clone());
+    check_new_credentials(&st, &auth, &wf, Some(&saved))?;
     wf.id = saved.id;
     wf.validate().map_err(bad)?;
     let pins = engine::load_pins(&st, &wf.id);
@@ -774,7 +1007,8 @@ async fn run_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String
 
 // ------------------------------------------------------------------ versions
 
-async fn list_versions(State(st): State<S>, _auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+async fn list_versions(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "viewer")?;
     let wf = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
     let mut list = st.db.list_versions(&id)?;
     if list.is_empty() {
@@ -785,11 +1019,13 @@ async fn list_versions(State(st): State<S>, _auth: AuthUser, Path(id): Path<Stri
     Ok(Json(json!(list)))
 }
 
-async fn get_version(State(st): State<S>, _auth: AuthUser, Path((id, version)): Path<(String, i64)>) -> R<Json<Value>> {
+async fn get_version(State(st): State<S>, auth: AuthUser, Path((id, version)): Path<(String, i64)>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "viewer")?;
     Ok(Json(st.db.get_version(&id, version)?.ok_or_else(not_found)?))
 }
 
 async fn restore_version(State(st): State<S>, auth: AuthUser, Path((id, version)): Path<(String, i64)>) -> R<Json<Workflow>> {
+    need_wf(&st, &auth, &id, "editor")?;
     let mut wf = st.db.get_workflow(&id)?.ok_or_else(not_found)?;
     let v = st.db.get_version(&id, version)?.ok_or_else(not_found)?;
     wf.name = v["name"].as_str().unwrap_or(&wf.name).to_string();
@@ -818,10 +1054,22 @@ async fn stats(State(st): State<S>, _auth: AuthUser, Query(q): Query<StatsQuery>
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
     let since = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
     let mut v = st.db.stats(&since)?;
+    if let Some(visible) = visible_workflows(&st, &_auth)? {
+        for key in ["topFailing", "slowestNodes"] {
+            if let Some(a) = v[key].as_array_mut() {
+                a.retain(|x| x["workflowId"].as_str().map(|w| visible.contains(w)).unwrap_or(false));
+            }
+        }
+    }
     let wfs = st.db.list_workflows()?;
     v["hours"] = json!(hours);
     v["workflows"] = json!({ "total": wfs.len(), "active": wfs.iter().filter(|w| w.active).count() });
-    v["upcoming"] = json!(scheduler::upcoming(&st, 10));
+    let mut upcoming = scheduler::upcoming(&st, 50);
+    if let Some(visible) = visible_workflows(&st, &_auth)? {
+        upcoming.retain(|x| x["workflowId"].as_str().map(|w| visible.contains(w)).unwrap_or(false));
+    }
+    upcoming.truncate(10);
+    v["upcoming"] = json!(upcoming);
     Ok(Json(v))
 }
 
@@ -847,7 +1095,8 @@ async fn metrics(State(st): State<S>, headers: HeaderMap) -> Response {
 
 // ------------------------------------------------------------------ pinned data
 
-async fn list_pins(State(st): State<S>, _auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+async fn list_pins(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "viewer")?;
     st.db.get_workflow(&id)?.ok_or_else(not_found)?;
     Ok(Json(json!(engine::load_pins(&st, &id))))
 }
@@ -858,6 +1107,7 @@ struct PinReq {
 }
 
 async fn set_pin(State(st): State<S>, auth: AuthUser, Path((id, node_id)): Path<(String, String)>, Json(p): Json<PinReq>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "editor")?;
     st.db.get_workflow(&id)?.ok_or_else(not_found)?;
     if node_id.is_empty() || node_id.len() > 100 {
         return Err(bad("bad node id"));
@@ -873,6 +1123,7 @@ async fn set_pin(State(st): State<S>, auth: AuthUser, Path((id, node_id)): Path<
 }
 
 async fn delete_pin(State(st): State<S>, auth: AuthUser, Path((id, node_id)): Path<(String, String)>) -> R<Json<Value>> {
+    need_wf(&st, &auth, &id, "editor")?;
     st.db.delete_pin(&id, &node_id)?;
     st.audit(&auth.user.email, "pin.clear", &id, &format!("node={node_id}"), auth.ip.as_deref());
     Ok(Json(json!({ "ok": true })))
@@ -938,12 +1189,17 @@ struct ExecQuery {
     limit: Option<i64>,
 }
 
-async fn list_executions(State(st): State<S>, _auth: AuthUser, Query(q): Query<ExecQuery>) -> R<Json<Value>> {
-    Ok(Json(json!(st.db.list_executions(q.workflow_id.as_deref(), q.limit.unwrap_or(100).clamp(1, 500))?)))
+async fn list_executions(State(st): State<S>, auth: AuthUser, Query(q): Query<ExecQuery>) -> R<Json<Value>> {
+    let mut list = st.db.list_executions(q.workflow_id.as_deref(), q.limit.unwrap_or(100).clamp(1, 500))?;
+    if let Some(visible) = visible_workflows(&st, &auth)? {
+        list.retain(|e| e["workflowId"].as_str().map(|w| visible.contains(w)).unwrap_or(false));
+    }
+    Ok(Json(json!(list)))
 }
 
 async fn get_execution(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
     let (mut e, data) = st.db.get_execution(&id)?.ok_or_else(not_found)?;
+    need_wf(&st, &auth, e["workflowId"].as_str().unwrap_or(""), "viewer")?;
     e["nodeRuns"] = match data {
         Some(sealed) => serde_json::from_str(&st.vault.open(&id, &sealed)?).map_err(anyhow::Error::from)?,
         None => Value::Null,
@@ -953,6 +1209,8 @@ async fn get_execution(State(st): State<S>, auth: AuthUser, Path(id): Path<Strin
 }
 
 async fn delete_execution(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    let (e, _) = st.db.get_execution(&id)?.ok_or_else(not_found)?;
+    need_wf(&st, &auth, e["workflowId"].as_str().unwrap_or(""), "editor")?;
     if !st.db.delete_execution(&id)? {
         return Err(not_found());
     }
@@ -988,25 +1246,40 @@ fn store_credential(st: &AppState, id: &str, c: &CredReq) -> R<()> {
     Ok(())
 }
 
-async fn list_credentials(State(st): State<S>, _auth: AuthUser) -> R<Json<Value>> {
-    Ok(Json(json!(st.db.list_credentials()?)))
+async fn list_credentials(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
+    let mut out = vec![];
+    for mut c in st.db.list_credentials()? {
+        if let Some(role) = cred_role(&st, &auth, c["id"].as_str().unwrap_or(""))? {
+            c["myRole"] = json!(role);
+            out.push(c);
+        }
+    }
+    Ok(Json(json!(out)))
 }
 
 async fn create_credential(State(st): State<S>, auth: AuthUser, Json(c): Json<CredReq>) -> R<Json<Value>> {
     let id = uuid::Uuid::new_v4().to_string();
     store_credential(&st, &id, &c)?;
+    st.db.set_shares("credential_shares", "credential_id", &id, &[(auth.user.id.clone(), "owner".into())])?;
     st.audit(&auth.user.email, "credential.create", &id, &format!("{} type={}", c.name, c.ctype), auth.ip.as_deref());
     Ok(Json(json!({"id": id, "name": c.name, "type": c.ctype})))
 }
 
 async fn update_credential(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(c): Json<CredReq>) -> R<Json<Value>> {
     st.db.get_credential_raw(&id)?.ok_or_else(not_found)?;
+    if cred_role(&st, &auth, &id)?.as_deref() != Some("owner") {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the credential's owner can change it".into()));
+    }
     store_credential(&st, &id, &c)?;
     st.audit(&auth.user.email, "credential.update", &id, &c.name, auth.ip.as_deref());
     Ok(Json(json!({"id": id, "name": c.name, "type": c.ctype})))
 }
 
 async fn delete_credential(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    if cred_role(&st, &auth, &id)?.as_deref() != Some("owner") {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the credential's owner can delete it".into()));
+    }
+    st.db.delete_shares_for("credential_shares", "credential_id", &id)?;
     if !st.db.delete_credential(&id)? {
         return Err(not_found());
     }
@@ -1082,7 +1355,7 @@ async fn test_copilot(State(st): State<S>, auth: AuthUser) -> R<Json<Value>> {
 
 /// Streams Copilot events as newline-delimited JSON until the request is done.
 async fn copilot_chat(State(st): State<S>, auth: AuthUser, Json(req): Json<copilot::ChatRequest>) -> R<Response> {
-    st.db.get_workflow(&req.workflow_id)?.ok_or_else(not_found)?;
+    need_wf(&st, &auth, &req.workflow_id, "editor")?;
     if req.message.trim().is_empty() {
         return Err(bad("message is empty"));
     }
@@ -1093,7 +1366,7 @@ async fn copilot_chat(State(st): State<S>, auth: AuthUser, Json(req): Json<copil
         return Err(bad("The Copilot is turned off. An admin can turn it on in Settings → AI Copilot."));
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
-    let actor = copilot::Actor { email: auth.user.email.clone(), ip: auth.ip.clone() };
+    let actor = copilot::Actor { email: auth.user.email.clone(), ip: auth.ip.clone(), user_id: auth.user.id.clone(), admin: auth.user.role == "admin" };
     tokio::spawn(copilot::run(st.clone(), actor, req, tx));
     let stream = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|v| (Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(format!("{v}\n"))), rx))

@@ -168,15 +168,17 @@ async function workflowsPage() {
       h('button', { class: 'primary', onclick: create }, '+ New workflow')),
     list.length === 0 ? h('div', { class: 'card empty' }, 'No workflows yet. Create one to get started.') :
       h('table', {},
-        h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Nodes'), h('th', {}, 'Updated'), h('th', {}, 'Active'), h('th', {}, '')),
+        h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Nodes'), h('th', {}, 'Updated'), h('th', {}, 'Active'), h('th', {}, 'Your access')),
         list.map((w) => {
           const cb = h('input', { type: 'checkbox', checked: w.active });
           cb.addEventListener('click', (e) => e.stopPropagation());
           cb.addEventListener('change', () => toggle(w, cb));
           return h('tr', { class: 'click', onclick: () => { location.hash = '#/workflow/' + w.id; } },
-            h('td', {}, h('b', {}, w.name)), h('td', {}, w.nodeCount), h('td', {}, fmtTime(w.updatedAt)),
-            h('td', {}, cb),
-            h('td', {}, h('button', { class: 'small danger', onclick: (e) => { e.stopPropagation(); del(w); } }, 'Delete')));
+            h('td', {}, h('b', {}, w.name), w.containsPhi ? h('span', { class: 'badge phi', style: { marginLeft: '6px' }, title: 'Tagged as containing PHI' }, '🛡 PHI') : null),
+            h('td', {}, w.nodeCount), h('td', {}, fmtTime(w.updatedAt)),
+            h('td', {}, w.myRole === 'viewer' ? (w.active ? 'on' : 'off') : cb),
+            h('td', {}, h('span', { class: 'help' }, w.myRole), ' ',
+              w.myRole === 'owner' ? h('button', { class: 'small danger', onclick: (e) => { e.stopPropagation(); del(w); } }, 'Delete') : null));
         }))));
 }
 
@@ -208,6 +210,8 @@ async function editorPage(id) {
   E.runBtn = runBtn;
   E.nameInput = nameInput;
   E.activeCb = active;
+  E.readOnly = wf.myRole === 'viewer';
+  if (E.readOnly) { active.disabled = true; runBtn.disabled = true; }
   E.dirtyEl = dirtyEl;
 
   const palette = h('div', { class: 'palette' },
@@ -236,7 +240,10 @@ async function editorPage(id) {
   shell('workflows',
     h('div', { class: 'edbar' },
       h('button', { class: 'small', onclick: () => { location.hash = '#/workflows'; } }, '←'),
-      nameInput, dirtyEl, h('span', { class: 'spacer' }),
+      nameInput, dirtyEl,
+      (wf.settings || {}).containsPhi ? h('span', { class: 'badge phi', title: 'Outbound calls only to PHI-approved hosts; the cloud Copilot never sees item values' }, '🛡 Contains PHI') : null,
+      wf.myRole === 'viewer' ? h('span', { class: 'badge' }, '👁 View only') : null,
+      h('span', { class: 'spacer' }),
       h('button', { class: 'small', onclick: () => { location.hash = '#/executions?workflowId=' + E.wf.id; } }, 'Executions'),
       h('button', { class: 'small', onclick: exportWf }, 'Export'),
       h('button', { class: 'small copilot-btn', title: 'AI Copilot (Ctrl+Space)', onclick: () => openCopilot() }, '✨ Copilot'),
@@ -262,6 +269,7 @@ function setDirty() { E.dirty = true; E.dirtyEl.textContent = '● unsaved chang
 function wfPayload() { return { name: E.wf.name, nodes: E.wf.nodes, connections: E.wf.connections, settings: E.wf.settings || {} }; }
 
 async function save() {
+  if (E.readOnly) throw new Error('You have view-only access to this workflow');
   const r = await api('PUT', '/workflows/' + E.wf.id, wfPayload());
   E.wf.updatedAt = r.updatedAt; E.dirty = false; E.dirtyEl.textContent = '';
 }
@@ -510,6 +518,43 @@ function renderSide() {
   else renderNodeSide();
 }
 
+/** Sharing editor for a workflow or credential. */
+function sharingCard(kind, id) {
+  const card = h('div', { class: 'card' }, h('b', {}, kind === 'workflow' ? 'Sharing' : 'Sharing'), h('div', { class: 'help' }, 'Loading…'));
+  const roles = kind === 'workflow' ? ['owner', 'editor', 'viewer'] : ['owner', 'user'];
+  const base = kind === 'workflow' ? `/workflows/${id}/shares` : `/credentials/${id}/shares`;
+  Promise.all([api('GET', base), api('GET', '/users/directory')]).then(([info, users]) => {
+    let shares = info.shares.map((x) => ({ ...x }));
+    const canEdit = info.myRole === 'owner';
+    const body = h('div', {});
+    const draw = () => {
+      body.replaceChildren(...[
+        shares.length ? null : h('div', { class: 'help' }, kind === 'workflow' ? 'Not shared yet — everyone can edit it until an owner is set.' : 'Not shared yet — everyone can use it.'),
+        ...shares.map((sh, i) => h('div', { class: 'row', style: { marginTop: '4px' } },
+          h('span', { style: { flex: 1 } }, sh.email),
+          canEdit ? h('select', { style: { width: '110px' }, onchange: (e) => { sh.role = e.target.value; } },
+            roles.filter((r) => sh.userId !== '*' || r !== 'owner').map((r) => h('option', { value: r, selected: r === sh.role ? 'selected' : null }, r))) : h('span', { class: 'help' }, sh.role),
+          canEdit ? h('button', { class: 'small', onclick: () => { shares.splice(i, 1); draw(); } }, '✕') : null))].filter(Boolean));
+      if (canEdit) {
+        const pick = h('select', {}, h('option', { value: '' }, '+ add person…'), h('option', { value: '*' }, 'Everyone'),
+          users.filter((u) => !shares.some((x) => x.userId === u.id)).map((u) => h('option', { value: u.id }, u.email)));
+        pick.onchange = () => {
+          if (!pick.value) return;
+          shares.push({ userId: pick.value, email: pick.value === '*' ? 'Everyone' : users.find((u) => u.id === pick.value).email, role: kind === 'workflow' ? 'viewer' : 'user' });
+          draw();
+        };
+        body.append(h('div', { class: 'row', style: { marginTop: '8px' } }, pick,
+          h('button', { class: 'small primary', onclick: async () => {
+            try { await api('PUT', base, shares.map((x) => ({ userId: x.userId, role: x.role }))); toast('Sharing saved'); } catch (e) { toast(e.message, true); }
+          } }, 'Save sharing')));
+      }
+    };
+    draw();
+    card.replaceChildren(h('b', {}, 'Sharing'), h('div', { class: 'help' }, `Your access: ${info.myRole}`), body);
+  }).catch((e) => card.replaceChildren(h('b', {}, 'Sharing'), h('div', { class: 'help' }, e.message)));
+  return card;
+}
+
 function nodeSettingsBox(node) {
   const st = node.settings || {};
   const upd = (k, v) => { node.settings = { ...(node.settings || {}), [k]: v }; setDirty(); renderCanvas(); };
@@ -558,6 +603,12 @@ function renderNodeSide() {
     side.replaceChildren(...[
       h('h3', {}, 'Workflow'),
       h('div', { class: 'desc' }, 'Click a node to edit it. Drag nodes in from the left panel.'),
+      h('div', { class: 'card' },
+        h('label', { class: 'switch', style: { margin: 0 } },
+          h('input', { type: 'checkbox', checked: !!(E.wf.settings || {}).containsPhi, onchange: (e) => { E.wf.settings = { ...(E.wf.settings || {}), containsPhi: e.target.checked }; setDirty(); } }),
+          h('b', {}, '🛡 Contains PHI')),
+        h('div', { class: 'help' }, 'Tagged workflows may only call hosts approved for PHI (Settings → Outbound network), and the cloud Copilot never sees their item values.')),
+      sharingCard('workflow', E.wf.id),
       h('div', { class: 'card' },
         h('b', {}, 'Error workflow'),
         h('div', { class: 'help' }, 'Runs when this workflow fails on a webhook or schedule (not on test runs). It must start with an Error Trigger.'),
@@ -1066,10 +1117,11 @@ async function credentialsPage() {
     formBox,
     list.length === 0 ? h('div', { class: 'card empty' }, 'No credentials stored.') :
       h('table', {},
-        h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Type'), h('th', {}, 'Updated'), h('th', {}, '')),
+        h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Type'), h('th', {}, 'Updated'), h('th', {}, 'Your access'), h('th', {}, '')),
         list.map((c) => h('tr', {},
-          h('td', {}, h('b', {}, c.name)), h('td', {}, c.type), h('td', {}, fmtTime(c.updatedAt)),
-          h('td', {}, h('div', { class: 'row' },
+          h('td', {}, h('b', {}, c.name)), h('td', {}, c.type), h('td', {}, fmtTime(c.updatedAt)), h('td', {}, c.myRole),
+          c.myRole !== 'owner' ? h('td', {}, h('span', { class: 'help' }, 'can use in workflows')) : h('td', {}, h('div', { class: 'row' },
+            h('button', { class: 'small', onclick: () => formBox.replaceChildren(h('div', { style: { maxWidth: '520px' } }, h('h3', {}, `Share "${c.name}"`), sharingCard('credential', c.id))) }, 'Share'),
             h('button', { class: 'small', onclick: () => openForm(c) }, 'Update'),
             h('button', { class: 'small danger', onclick: async () => { if (confirm(`Delete credential "${c.name}"?`)) { await api('DELETE', '/credentials/' + c.id); route(); } } }, 'Delete'))))))));
 }
@@ -1135,6 +1187,7 @@ async function copilotSettingsCard(isAdmin) {
     h('div', { class: 'help' }, `Currently: ${info.label}`),
     h('label', {}, 'Model'), backend, local, cloud,
     ...cb('shareData', 'Let the model see item values from runs', 'Off: it sees only item counts and field names (recommended when workflows carry PHI).'),
+    ...cb('cloudBaa', 'The cloud provider is covered by a BAA', 'Allows the cloud Copilot on workflows tagged as containing PHI (item values are still never sent).'),
     ...cb('voiceInput', 'Show the 🎤 button', 'Uses the browser\'s speech recognition; Chrome and Edge send the audio to Google/Microsoft.'),
     h('div', { class: 'row', style: { marginTop: '12px' } },
       h('button', { class: 'primary', onclick: async () => {
@@ -1197,6 +1250,49 @@ function mfaCard() {
   return card;
 }
 
+function outboundCard() {
+  const card = h('div', { class: 'card', style: { maxWidth: '900px', marginTop: '20px' } }, h('h3', { style: { marginTop: 0 } }, '🌐 Outbound network'), h('div', { class: 'help' }, 'Loading…'));
+  api('GET', '/outbound').then((p) => {
+    const hosts = p.hosts.map((x) => ({ ...x }));
+    const mode = h('select', {}, [['off', 'Allow any host (PHI-tagged workflows still need PHI-approved hosts)'], ['enforce', 'Only hosts on this list']].map(([v, l]) => h('option', { value: v, selected: p.mode === v ? 'selected' : null }, l)));
+    const list = h('div', {});
+    const draw = () => list.replaceChildren(
+      h('table', {}, h('tr', {}, h('th', {}, 'Host pattern'), h('th', {}, 'Approved for PHI (BAA)'), h('th', {}, 'Note'), h('th', {}, '')),
+        hosts.map((x, i) => {
+          const env = x.note === 'N8R_OUTBOUND_ALLOWLIST';
+          return h('tr', {},
+            h('td', {}, h('input', { value: x.pattern, disabled: env, placeholder: 'api.example.org or *.example.org', oninput: (e) => { x.pattern = e.target.value; } })),
+            h('td', {}, h('input', { type: 'checkbox', checked: x.phi, disabled: env, onchange: (e) => { x.phi = e.target.checked; } })),
+            h('td', {}, h('input', { value: x.note, disabled: env, oninput: (e) => { x.note = e.target.value; } })),
+            h('td', {}, env ? h('span', { class: 'help' }, 'from environment') : h('button', { class: 'small', onclick: () => { hosts.splice(i, 1); draw(); } }, '✕')));
+        })),
+      h('button', { class: 'small', style: { marginTop: '6px' }, onclick: () => { hosts.push({ pattern: '', phi: false, note: '' }); draw(); } }, '+ Add host'));
+    draw();
+    card.replaceChildren(h('h3', { style: { marginTop: 0 } }, '🌐 Outbound network'),
+      h('div', { class: 'help' }, 'Controls which hosts HTTP Request (and future integration nodes) may call. Every redirect hop is checked too; cloud metadata addresses are always blocked.'),
+      h('label', {}, 'Mode'), mode, h('label', {}, 'Hosts'), list,
+      h('div', { style: { marginTop: '10px' } }, h('button', { class: 'primary', onclick: async () => {
+        try { await api('PUT', '/outbound', { mode: mode.value, hosts: hosts.filter((x) => x.pattern.trim()) }); toast('Outbound network policy saved'); } catch (e) { toast(e.message, true); }
+      } }, 'Save')));
+  });
+  return card;
+}
+
+function auditToolsCard() {
+  const result = h('span', { class: 'help' });
+  const from = h('input', { type: 'date', style: { width: '160px' } }), to = h('input', { type: 'date', style: { width: '160px' } });
+  const dl = (fmt) => { const q = new URLSearchParams({ format: fmt }); if (from.value) q.set('from', from.value); if (to.value) q.set('to', to.value); location.href = '/api/audit/export?' + q; };
+  return h('div', { class: 'card' }, h('div', { class: 'row', style: { flexWrap: 'wrap' } },
+    h('button', { onclick: async () => {
+      result.textContent = 'Checking…';
+      const r = await api('GET', '/audit/verify');
+      result.textContent = r.ok ? `✓ Intact — all ${r.rows} entries verify` : `✕ Broken at entry #${r.brokenAt} — the log was altered outside n8r`;
+    } }, 'Verify integrity'), result, h('span', { class: 'spacer' }),
+    h('span', { class: 'help' }, 'Export from'), from, h('span', { class: 'help' }, 'to'), to,
+    h('button', { onclick: () => dl('csv') }, 'Export CSV'), h('button', { onclick: () => dl('json') }, 'Export JSON')),
+    h('div', { class: 'help', style: { marginTop: '6px' } }, 'Set N8R_SYSLOG_ADDR to also stream every entry to your SIEM / syslog collector.'));
+}
+
 async function settingsPage() {
   const isAdmin = S.me.role === 'admin';
   const cur = h('input', { type: 'password', autocomplete: 'current-password' });
@@ -1240,7 +1336,9 @@ async function settingsPage() {
               if (!confirm(`Reset two-factor authentication for ${u.email}? They'll need to set it up again.`)) return;
               try { await api('POST', `/users/${u.id}/reset-mfa`); toast('MFA reset'); route(); } catch (e) { toast(e.message, true); }
             } }, 'Reset MFA') : null))))),
-      h('h1', { style: { marginTop: '28px' } }, 'Audit log', h('span', { class: 'help' }, 'Most recent 200 events (append-only)')),
+      outboundCard(),
+      h('h1', { style: { marginTop: '28px' } }, 'Audit log', h('span', { class: 'help' }, 'Most recent 200 events (append-only, hash-chained)')),
+      auditToolsCard(),
       h('table', {},
         h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Actor'), h('th', {}, 'Action'), h('th', {}, 'Target'), h('th', {}, 'Detail'), h('th', {}, 'IP')),
         audit.map((a) => h('tr', {}, h('td', {}, fmtTime(a.ts)), h('td', {}, a.actor), h('td', {}, a.action), h('td', {}, a.target), h('td', {}, a.detail), h('td', {}, a.ip || '')))));

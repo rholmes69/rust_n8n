@@ -38,6 +38,9 @@ impl NodeSettings {
 pub struct WorkflowSettings {
     /// Workflow (with an Error Trigger) to run when a production execution fails.
     pub error_workflow: String,
+    /// Tagged as handling PHI: outbound calls only to PHI-approved hosts, and the
+    /// Copilot never sends item values to a cloud model.
+    pub contains_phi: bool,
 }
 
 /// A single node placed on the workflow canvas.

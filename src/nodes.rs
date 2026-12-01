@@ -594,7 +594,7 @@ async fn http_one(ctx: &NodeCtx<'_>, item: &Value, idx: usize, cred: Option<&(St
     }
     let method = reqwest::Method::from_bytes(method.as_bytes())?;
     let timeout = ctx.param_f64("timeout", item, idx).unwrap_or(30.0).clamp(1.0, 600.0);
-    let mut req = ctx.state.http.request(method, &url).timeout(Duration::from_secs_f64(timeout));
+    let mut req = ctx.state.http_no_redirect.request(method, &url).timeout(Duration::from_secs_f64(timeout));
 
     for (key, list) in [("headers", true), ("query", false)] {
         if let Value::Array(fields) = ctx.param(key, item, idx)? {
@@ -646,7 +646,7 @@ async fn http_one(ctx: &NodeCtx<'_>, item: &Value, idx: usize, cred: Option<&(St
         _ => {}
     }
 
-    let resp = req.send().await.map_err(|e| anyhow!("request failed: {e}"))?;
+    let resp = crate::outbound::send(ctx.state, req.build()?, ctx.workflow.settings.contains_phi).await?;
     let status = resp.status();
     let headers: Map<String, Value> = resp
         .headers()
