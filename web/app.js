@@ -474,6 +474,8 @@ function paramInput(node, p) {
     case 'options':
       return h('select', { onchange: (e) => { set(e.target.value); renderSide(); } },
         p.options.map((o) => h('option', { value: o, selected: o === cur ? 'selected' : null }, o)));
+    case 'text':
+      return h('textarea', { rows: 4, style: { fontFamily: 'inherit', fontSize: '13px' }, value: typeof cur === 'string' ? cur : '', oninput: (e) => set(e.target.value) });
     case 'json': case 'code':
       return h('textarea', { spellcheck: 'false', rows: p.kind === 'code' ? 12 : 5, value: typeof cur === 'string' ? cur : pretty(cur), oninput: (e) => set(e.target.value) });
     case 'workflow': {

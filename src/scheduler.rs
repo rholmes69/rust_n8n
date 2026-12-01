@@ -68,9 +68,68 @@ pub fn sync(state: Arc<AppState>, wf: &Workflow) {
             }
         }));
     }
+    for node in wf.nodes.iter().filter(|n| n.node_type == "emailTrigger" && !n.disabled) {
+        let st = state.clone();
+        let wf_id = wf.id.clone();
+        let node_id = node.id.clone();
+        let p = |k: &str| node.parameters.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        let every = p("pollSeconds").as_f64().or_else(|| p("pollSeconds").as_str().and_then(|s| s.parse().ok())).unwrap_or(60.0).max(30.0);
+        let mark_read = !matches!(p("markRead"), serde_json::Value::Bool(false));
+        let mailbox = p("mailbox").as_str().unwrap_or("INBOX").to_string();
+        let cred_id = p("credentialId").as_str().unwrap_or("").to_string();
+        handles.push(tokio::spawn(async move {
+            let key = format!("imap:{wf_id}:{node_id}");
+            let mut last_error = String::new();
+            loop {
+                if let Err(e) = poll_mail(&st, &wf_id, &node_id, &key, &cred_id, &mailbox, mark_read).await {
+                    let msg = format!("{e:#}");
+                    if msg != last_error {
+                        tracing::warn!("email trigger of workflow {wf_id}: {msg}");
+                        st.audit("email-trigger", "trigger.error", &wf_id, &msg, None);
+                        last_error = msg;
+                    }
+                } else {
+                    last_error.clear();
+                }
+                tokio::time::sleep(Duration::from_secs_f64(every)).await;
+            }
+        }));
+    }
     if !handles.is_empty() {
         map.insert(wf.id.clone(), handles);
     }
+}
+
+async fn poll_mail(st: &AppState, wf_id: &str, node_id: &str, key: &str, cred_id: &str, mailbox: &str, mark_read: bool) -> anyhow::Result<()> {
+    let (ctype, cred) = st.load_credential_quiet(cred_id)?;
+    if ctype != "imap" {
+        anyhow::bail!("the email trigger needs an IMAP credential");
+    }
+    let wf = match st.db.get_workflow(wf_id)? {
+        Some(w) if w.active => w,
+        _ => return Ok(()),
+    };
+    let saved: serde_json::Value = st.db.get_setting(key)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let opt = crate::messaging::ImapOptions {
+        mailbox: mailbox.to_string(),
+        mark_read,
+        after_uid: saved["uid"].as_u64().map(|u| u as u32),
+        max: 25,
+    };
+    let (items, max_uid, validity) = crate::messaging::fetch_new_mail(st, &cred, &opt, wf.settings.contains_phi).await?;
+    // UIDVALIDITY changed: the mailbox was rebuilt and old UIDs mean nothing.
+    if saved["validity"].as_u64().is_some() && validity.map(|v| v as u64) != saved["validity"].as_u64() {
+        st.db.set_setting(key, &serde_json::json!({ "validity": validity }).to_string())?;
+        return Ok(());
+    }
+    for item in items {
+        let req = RunRequest { workflow: wf.clone(), mode: "email".into(), start_node: Some(node_id.to_string()), trigger_items: Some(vec![item]), depth: 0, pins: Default::default() };
+        engine::run_and_record(st, req, "email-trigger").await;
+    }
+    if let Some(u) = max_uid {
+        st.db.set_setting(key, &serde_json::json!({ "uid": u, "validity": validity }).to_string())?;
+    }
+    Ok(())
 }
 
 /// Next fire times of every enabled Schedule Trigger in active workflows.

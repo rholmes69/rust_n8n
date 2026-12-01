@@ -152,6 +152,55 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "emailTrigger", "displayName": "Email Trigger (IMAP)", "group": "trigger", "color": "#0072c6",
+                "description": "Starts the workflow for each new email in a mailbox (checked every poll interval while active). Item: {from, to, subject, date, text, attachments}.",
+                "inputs": 0, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "IMAP credential", "kind": "credential", "credentialType": "imap", "default": ""},
+                    {"name": "mailbox", "label": "Mailbox / folder", "kind": "string", "default": "INBOX"},
+                    {"name": "pollSeconds", "label": "Check every (seconds)", "kind": "number", "default": 60, "help": "Minimum 30."},
+                    {"name": "markRead", "label": "Mark processed emails as read", "kind": "boolean", "default": true}
+                ]
+            }),
+            json!({
+                "type": "sendEmail", "displayName": "Send Email", "group": "action", "color": "#0072c6",
+                "description": "Sends an email through SMTP for each incoming item.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "SMTP credential", "kind": "credential", "credentialType": "smtp", "default": ""},
+                    {"name": "to", "label": "To", "kind": "string", "default": "", "placeholder": "it@example.org, {{ $json.email }}"},
+                    {"name": "cc", "label": "Cc", "kind": "string", "default": ""},
+                    {"name": "bcc", "label": "Bcc", "kind": "string", "default": ""},
+                    {"name": "replyTo", "label": "Reply-To", "kind": "string", "default": ""},
+                    {"name": "subject", "label": "Subject", "kind": "string", "default": ""},
+                    {"name": "format", "label": "Format", "kind": "options", "default": "text", "options": ["text","html"]},
+                    {"name": "body", "label": "Body", "kind": "text", "default": ""}
+                ]
+            }),
+            json!({
+                "type": "teams", "displayName": "Microsoft Teams", "group": "action", "color": "#5059c9",
+                "description": "Posts a card to a Teams channel through a Workflows (incoming) webhook.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "Teams webhook credential", "kind": "credential", "credentialType": "teamsWebhook", "default": ""},
+                    {"name": "title", "label": "Title", "kind": "string", "default": ""},
+                    {"name": "text", "label": "Message", "kind": "text", "default": ""},
+                    {"name": "facts", "label": "Facts (name → value)", "kind": "fields", "default": []},
+                    {"name": "buttonText", "label": "Button text", "kind": "string", "default": ""},
+                    {"name": "buttonUrl", "label": "Button URL", "kind": "string", "default": ""}
+                ]
+            }),
+            json!({
+                "type": "slack", "displayName": "Slack", "group": "action", "color": "#4a154b",
+                "description": "Posts a message to Slack with an incoming webhook or a bot token.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "Slack credential (webhook or bot)", "kind": "credential", "default": ""},
+                    {"name": "channel", "label": "Channel (bot token only)", "kind": "string", "default": "", "placeholder": "#it-alerts"},
+                    {"name": "text", "label": "Message", "kind": "text", "default": "", "help": "Slack formatting: *bold*, _italic_, <https://link|label>."}
+                ]
+            }),
+            json!({
                 "type": "noOp", "displayName": "No Operation", "group": "action", "color": "#b0b0b0",
                 "description": "Passes items through unchanged.",
                 "inputs": 1, "outputs": ["main"], "parameters": []
@@ -305,6 +354,22 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
             let items = to_items(data);
             Ok(vec![if items.is_empty() { vec![json!({})] } else { items }])
         }
+        "emailTrigger" => {
+            if !input.is_empty() {
+                return Ok(vec![input]);
+            }
+            // Test run: peek at up to 5 unread emails without marking them read.
+            let (ctype, cred) = ctx.state.load_credential(&expr::value_to_string(&ctx.raw("credentialId"))).context("IMAP credential")?;
+            if ctype != "imap" {
+                bail!("choose an IMAP credential");
+            }
+            let opt = crate::messaging::ImapOptions { mailbox: expr::value_to_string(&ctx.raw("mailbox")), mark_read: false, after_uid: None, max: 5 };
+            let (items, _, _) = crate::messaging::fetch_new_mail(ctx.state, &cred, &opt, ctx.workflow.settings.contains_phi).await?;
+            Ok(vec![items])
+        }
+        "sendEmail" => exec_send_email(ctx, input).await.map(|i| vec![i]),
+        "teams" => exec_teams(ctx, input).await.map(|i| vec![i]),
+        "slack" => exec_slack(ctx, input).await.map(|i| vec![i]),
         "webhook" | "workflowTrigger" | "errorTrigger" => Ok(vec![if input.is_empty() { vec![json!({})] } else { input }]),
         "switch" => exec_switch(ctx, input),
         "splitInBatches" => exec_split(ctx, input),
@@ -521,6 +586,79 @@ async fn exec_subworkflow(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
             bail!("sub-workflow '{}' failed (execution {}): {}", wf.name, res.execution_id, res.error.unwrap_or_default());
         }
         out.extend(res.last_output);
+    }
+    Ok(out)
+}
+
+fn credential_of(ctx: &NodeCtx, want: &[&str]) -> Result<(String, Value)> {
+    let id = expr::value_to_string(&ctx.raw("credentialId"));
+    if id.is_empty() {
+        bail!("choose a credential");
+    }
+    let (t, data) = ctx.state.load_credential(&id).context("loading credential")?;
+    if !want.contains(&t.as_str()) {
+        bail!("this node needs a {} credential, not {t}", want.join(" or "));
+    }
+    Ok((t, data))
+}
+
+fn each_item(input: Items) -> Items {
+    if input.is_empty() { vec![json!({})] } else { input }
+}
+
+async fn exec_send_email(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let (_, cred) = credential_of(ctx, &["smtp"])?;
+    let mut out = vec![];
+    for (i, item) in each_item(input).iter().enumerate() {
+        let mail = crate::messaging::Email {
+            to: ctx.param_str("to", item, i)?,
+            cc: ctx.param_str("cc", item, i)?,
+            bcc: ctx.param_str("bcc", item, i)?,
+            reply_to: ctx.param_str("replyTo", item, i)?,
+            subject: ctx.param_str("subject", item, i)?,
+            body: ctx.param_str("body", item, i)?,
+            html: expr::value_to_string(&ctx.raw("format")) == "html",
+        };
+        let mut r = crate::messaging::send_email(ctx.state, &cred, &mail, ctx.workflow.settings.contains_phi).await?;
+        r["to"] = json!(mail.to);
+        r["subject"] = json!(mail.subject);
+        out.push(r);
+    }
+    Ok(out)
+}
+
+async fn exec_teams(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let (_, cred) = credential_of(ctx, &["teamsWebhook"])?;
+    let mut out = vec![];
+    for (i, item) in each_item(input).iter().enumerate() {
+        let facts: Vec<(String, String)> = match ctx.param("facts", item, i)? {
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|f| Some((f["name"].as_str()?.to_string(), expr::value_to_string(&f["value"]))))
+                .filter(|(n, _)| !n.trim().is_empty())
+                .collect(),
+            _ => vec![],
+        };
+        let button = Some((ctx.param_str("buttonText", item, i)?, ctx.param_str("buttonUrl", item, i)?));
+        let title = ctx.param_str("title", item, i)?;
+        let text = ctx.param_str("text", item, i)?;
+        if title.is_empty() && text.is_empty() && facts.is_empty() {
+            bail!("nothing to post: give a title, message or facts");
+        }
+        out.push(crate::messaging::post_teams(ctx.state, &cred, &title, &text, &facts, button, ctx.workflow.settings.contains_phi).await?);
+    }
+    Ok(out)
+}
+
+async fn exec_slack(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let (t, cred) = credential_of(ctx, &["slackWebhook", "slackBot"])?;
+    let mut out = vec![];
+    for (i, item) in each_item(input).iter().enumerate() {
+        let text = ctx.param_str("text", item, i)?;
+        if text.trim().is_empty() {
+            bail!("the message is empty");
+        }
+        out.push(crate::messaging::post_slack(ctx.state, &t, &cred, &ctx.param_str("channel", item, i)?, &text, ctx.workflow.settings.contains_phi).await?);
     }
     Ok(out)
 }

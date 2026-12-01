@@ -83,6 +83,13 @@ impl Policy {
         })
     }
 
+    /// Checks a host reached by a non-HTTP protocol (SMTP, IMAP, SFTP, databases…).
+    pub fn check_host(&self, host: &str, phi: bool) -> Result<()> {
+        let h = host.trim();
+        let h = if h.contains(':') && !h.starts_with('[') && h.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{h}]") } else { h.to_string() };
+        self.check(&format!("https://{h}/"), phi)
+    }
+
     /// Checks one URL. `phi` = the workflow is tagged as containing PHI.
     pub fn check(&self, url: &str, phi: bool) -> Result<()> {
         let u = reqwest::Url::parse(url).map_err(|e| anyhow!("bad URL: {e}"))?;
