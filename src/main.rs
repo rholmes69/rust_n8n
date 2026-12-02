@@ -18,6 +18,7 @@ mod healthcare;
 mod messaging;
 mod metrics;
 mod models;
+mod n8n;
 mod nodes;
 mod outbound;
 mod postgres;

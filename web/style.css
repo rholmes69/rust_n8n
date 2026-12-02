@@ -159,3 +159,7 @@ svg.chart text.axis { font-size: 9px; fill: var(--muted); }
 .cp-voice { font-size: 12px; color: var(--accent); min-height: 16px; margin-top: 4px; }
 .cond-row { grid-template-columns: 1fr 92px 1.2fr auto; }
 .tool-row { padding: 8px; margin: 6px 0; display: grid; gap: 6px; }
+.import-list { margin: 4px 0 0 18px; padding: 0; font-size: 12.5px; }
+.import-result { margin-top: 10px; }
+.badge.err { background: #fee2e2; color: #991b1b; }
+.warn-badge { position: absolute; top: -9px; left: 8px; background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; border-radius: 8px; font-size: 10.5px; padding: 0 6px; }

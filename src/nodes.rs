@@ -44,7 +44,7 @@ pub fn descriptions() -> &'static Vec<Value> {
                 "inputs": 0, "outputs": ["main"],
                 "parameters": [
                     {"name": "cron", "label": "Cron expression", "kind": "string", "default": "0 */15 * * * *",
-                     "help": "6 fields: sec min hour day-of-month month day-of-week. 5-field expressions are accepted (seconds = 0)."}
+                     "help": "6 fields: sec min hour day-of-month month day-of-week. 5-field expressions are accepted (seconds = 0). Day of week: MON–SUN, or 0–7 with 0 and 7 = Sunday."}
                 ]
             }),
             json!({
@@ -1613,12 +1613,62 @@ fn truncate(s: &str, n: usize) -> String {
 
 /// Normalise a cron expression to the 6/7-field form the `cron` crate expects.
 pub fn normalize_cron(expr: &str) -> String {
-    let fields = expr.split_whitespace().count();
-    if fields == 5 { format!("0 {}", expr.trim()) } else { expr.trim().to_string() }
+    let mut f: Vec<String> = expr.split_whitespace().map(String::from).collect();
+    if f.len() == 5 {
+        f.insert(0, "0".into());
+    }
+    // Day of week: standard cron numbers (0 or 7 = Sunday, 1 = Monday) — the cron
+    // crate counts 1 = Sunday — so numbers become names.
+    if f.len() >= 6 {
+        f[5] = weekday_names(&f[5]);
+    }
+    f.join(" ")
+}
+
+fn weekday_names(field: &str) -> String {
+    const N: [&str; 8] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
+    let day = |s: &str| s.parse::<usize>().ok().filter(|d| *d <= 7).map(|d| N[d].to_string());
+    field
+        .split(',')
+        .map(|part| {
+            let (range, step) = match part.split_once('/') {
+                Some((r, st)) => (r, Some(st)),
+                None => (part, None),
+            };
+            let mapped = match range.split_once('-') {
+                Some((a, b)) => match (a.parse::<usize>(), b.parse::<usize>()) {
+                    // a range ending on Sunday (…-7 or …-0) wraps: list the days
+                    (Ok(x), Ok(y)) if (y == 7 || y == 0) && x > 0 && step.is_none() && x <= 7 => (x..=7).map(|d| N[d]).collect::<Vec<_>>().join(","),
+                    _ => match (day(a), day(b)) {
+                        (Some(x), Some(y)) => format!("{x}-{y}"),
+                        _ => range.to_string(),
+                    },
+                },
+                None => day(range).unwrap_or_else(|| range.to_string()),
+            };
+            match step {
+                Some(st) => format!("{mapped}/{st}"),
+                None => mapped,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cron_weekdays_use_standard_numbers() {
+        assert_eq!(normalize_cron("0 7 * * 1-5"), "0 0 7 * * MON-FRI");
+        assert_eq!(normalize_cron("0 0 7 * * 0,6"), "0 0 7 * * SUN,SAT");
+        assert_eq!(normalize_cron("0 30 6 * * 5-7"), "0 30 6 * * FRI,SAT,SUN");
+        assert_eq!(normalize_cron("0 0 7 * * Mon-Fri"), "0 0 7 * * Mon-Fri");
+        assert_eq!(normalize_cron("*/5 * * * *"), "0 */5 * * * *");
+        use std::str::FromStr;
+        let s = cron::Schedule::from_str(&normalize_cron("0 9 * * 1")).unwrap();
+        assert_eq!(s.upcoming(chrono::Utc).next().unwrap().format("%a").to_string(), "Mon");
+    }
+
     use super::*;
 
     #[test]
