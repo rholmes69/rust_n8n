@@ -10,17 +10,12 @@ use crate::AppState;
 
 // ------------------------------------------------------------------ AI node
 
-/// The model backend for AI work on a workflow, applying the PHI rules:
-/// PHI-tagged workflows may only use a cloud model when an admin confirmed a BAA.
-pub fn backend_for(state: &AppState, phi: bool) -> Result<(Backend, Settings)> {
+/// The model backend for AI work on a workflow (`wf` = its settings), applying the PHI
+/// rules: PHI work goes to the local model, to a cloud model with a confirmed BAA, or
+/// nowhere — see `copilot::backend_for`.
+pub fn backend_for(state: &AppState, wf: &crate::models::WorkflowSettings) -> Result<(Backend, Settings)> {
     let s = Settings::load(state);
-    let b = Backend::from_settings(state, &s)?;
-    if let Backend::OpenAi { url, .. } = &b {
-        if phi && !s.cloud_baa {
-            bail!("this workflow is tagged as containing PHI and the configured AI model is a cloud service without a confirmed BAA (Settings → AI Copilot)");
-        }
-        crate::outbound::Policy::load(state).check(&format!("{url}/chat/completions"), phi)?;
-    }
+    let (b, _) = copilot::backend_for(state, &s, s.treat_as_phi(wf))?;
     Ok((b, s))
 }
 
@@ -56,11 +51,11 @@ pub struct AiTask {
 }
 
 /// Runs one AI task. Returns the value to put on the item and the cost (USD).
-pub async fn run_task(state: &AppState, phi: bool, task: &AiTask) -> Result<(Value, f64)> {
+pub async fn run_task(state: &AppState, wf: &crate::models::WorkflowSettings, task: &AiTask) -> Result<(Value, f64)> {
     if task.text.trim().is_empty() {
         bail!("there's no text to work on (check the Text parameter)");
     }
-    let (backend, _) = backend_for(state, phi)?;
+    let (backend, _) = backend_for(state, wf)?;
     let system = "You are a careful assistant inside a hospital IT automation tool. Use only the text you are given; \
 never invent facts. If the text doesn't contain something, say so (or use null).";
     let (prompt, json_mode) = match task.operation.as_str() {

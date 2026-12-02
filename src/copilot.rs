@@ -47,6 +47,12 @@ pub struct Settings {
     pub voice_input: bool,
     /// The cloud provider is covered by a BAA, so the Copilot may be used on PHI-tagged workflows.
     pub cloud_baa: bool,
+    /// Where AI work on PHI workflows goes when the configured model is a cloud one:
+    /// "local" (the Ollama model), "cloud" (only with `cloud_baa`) or "block".
+    /// Settings saved before this option existed get "local".
+    pub phi_route: String,
+    /// With a cloud model, every workflow counts as PHI unless an admin verified it has none.
+    pub phi_by_default: bool,
     /// Local speech-to-text server (whisper.cpp `/inference` or an OpenAI-compatible
     /// `/v1/audio/transcriptions`). Empty = off.
     pub whisper_url: String,
@@ -64,6 +70,8 @@ impl Default for Settings {
             share_data: false,
             voice_input: false,
             cloud_baa: false,
+            phi_route: "local".into(),
+            phi_by_default: true,
             whisper_url: String::new(),
             whisper_model: "whisper-1".into(),
         }
@@ -73,6 +81,21 @@ impl Default for Settings {
 impl Settings {
     pub fn load(state: &AppState) -> Settings {
         state.db.get_setting("copilot").ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn phi_route(&self) -> &str {
+        match self.phi_route.as_str() {
+            "local" | "block" => &self.phi_route,
+            "cloud" if self.cloud_baa => "cloud",
+            "cloud" => "block", // a cloud route without a confirmed BAA is never used
+            _ if self.cloud_baa => "cloud",
+            _ => "block",
+        }
+    }
+
+    /// Whether AI work on a workflow must be treated as touching PHI.
+    pub fn treat_as_phi(&self, wf: &crate::models::WorkflowSettings) -> bool {
+        wf.contains_phi || (self.phi_by_default && !wf.verified_no_phi)
     }
 
     pub fn save(&self, state: &AppState) -> Result<()> {
@@ -91,6 +114,12 @@ impl Settings {
         if self.ollama_model.trim().is_empty() || self.api_model.trim().is_empty() {
             bail!("model names can't be empty");
         }
+        if !["local", "cloud", "block"].contains(&self.phi_route.as_str()) {
+            bail!("PHI routing must be local, cloud or block");
+        }
+        if self.phi_route == "cloud" && !self.cloud_baa {
+            bail!("sending PHI workflows to the cloud model needs the BAA confirmation");
+        }
         let w = self.whisper_url.trim();
         if !w.is_empty() && !(w.starts_with("http://") || w.starts_with("https://")) {
             bail!("the speech-to-text URL must start with http:// or https://");
@@ -98,6 +127,62 @@ impl Settings {
         Ok(())
     }
 }
+
+/// The model to use for AI work on a workflow, applying the PHI rules. Returns the
+/// backend and, when the PHI rules changed the choice, a note saying why.
+pub fn backend_for(state: &AppState, s: &Settings, phi: bool) -> Result<(Backend, Option<String>)> {
+    let b = Backend::from_settings(state, s)?;
+    if b.local() || !phi {
+        if let Backend::OpenAi { url, .. } = &b {
+            crate::outbound::Policy::load(state).check(&format!("{url}/chat/completions"), false)?;
+        }
+        return Ok((b, None));
+    }
+    match s.phi_route() {
+        "cloud" => {
+            if let Backend::OpenAi { url, .. } = &b {
+                // with PHI the host must also be on the PHI-approved list
+                let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+                crate::outbound::Policy::load(state).check(&format!("{url}/chat/completions"), true).map_err(|e| {
+                    anyhow!("This workflow may contain PHI: the cloud model is only used for it when {host} is on the PHI-approved hosts list (Settings → Outbound network). ({e})")
+                })?;
+            }
+            Ok((b, None))
+        }
+        "local" => {
+            let local = Backend::Ollama { url: s.ollama_url.trim_end_matches('/').into(), model: s.ollama_model.clone() };
+            Ok((local.clone(), Some(format!("This workflow may contain PHI, so it uses the local model ({}) instead of the cloud model.", local.label()))))
+        }
+        _ => bail!(
+            "This workflow may contain PHI and cloud AI isn't approved for PHI. An admin can send PHI workflows to the local model (Settings → AI Copilot), confirm a BAA, or mark this workflow as verified free of PHI."
+        ),
+    }
+}
+
+/// True for OpenRouter, where n8r can require zero-data-retention providers.
+pub fn is_openrouter(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h == "openrouter.ai" || h.ends_with(".openrouter.ai"))).unwrap_or(false)
+}
+
+/// OpenRouter provider routing: only providers that neither store prompts nor train on
+/// them (zero data retention). Requests fail rather than fall back to other providers.
+pub fn privacy_routing(url: &str, body: &mut Value) {
+    if is_openrouter(url) {
+        body["provider"] = json!({ "data_collection": "deny", "zdr": true });
+    }
+}
+
+fn api_error(url: &str, status: u16, v: &Value) -> anyhow::Error {
+    let msg = v["error"]["message"].as_str().unwrap_or("");
+    let low = msg.to_lowercase();
+    if is_openrouter(url) && (status == 404 || low.contains("data policy") || low.contains("no endpoints")) {
+        return anyhow!("model API HTTP {status}: {msg} — n8r only allows OpenRouter providers with zero data retention; choose a model that has one (OpenRouter's model pages list ZDR providers).");
+    }
+    anyhow!("model API HTTP {status}: {msg}")
+}
+
+/// Stands in for data the model may not see; writing it back is ignored.
+pub const HIDDEN: &str = "<hidden: data is only shared with a local model when data sharing is on>";
 
 /// The API key and where it came from: environment first, then the encrypted setting.
 pub fn api_key(state: &AppState) -> Option<(String, &'static str)> {
@@ -392,7 +477,14 @@ impl Session {
             "active": self.wf.active,
             "errorWorkflow": self.state.db.get_workflow(&self.wf.settings.error_workflow).ok().flatten().map(|w| w.name),
             "nodes": self.wf.nodes.iter().map(|n| {
-                let mut v = json!({ "name": n.name, "type": n.node_type, "parameters": n.parameters });
+                let mut params = n.parameters.clone();
+                if !self.share {
+                    // sample data typed into the editor is data, not workflow structure
+                    if params.get("testData").is_some_and(|v| !v.is_null() && v != "" && v != "[{}]" && v != &json!([]) && v != &json!([{}])) {
+                        params.insert("testData".into(), json!(HIDDEN));
+                    }
+                }
+                let mut v = json!({ "name": n.name, "type": n.node_type, "parameters": params });
                 if n.disabled { v["disabled"] = json!(true); }
                 if !n.settings.is_default() { v["settings"] = json!(n.settings); }
                 v
@@ -622,7 +714,9 @@ impl Session {
                 let t = self.wf.nodes[i].node_type.clone();
                 let mut done = vec![];
                 if let Some(Value::Object(m)) = a.get("parameters") {
-                    let p = self.coerce_params(&t, m)?;
+                    let mut m = m.clone();
+                    m.retain(|_, v| v != HIDDEN); // the model echoing a placeholder back changes nothing
+                    let p = self.coerce_params(&t, &m)?;
                     let keys: Vec<String> = p.keys().cloned().collect();
                     self.wf.nodes[i].parameters.extend(p);
                     done.push(format!("set {}", keys.join(", ")));
@@ -982,11 +1076,12 @@ pub async fn complete(http: &reqwest::Client, backend: &Backend, messages: Vec<V
             if json_mode {
                 body["response_format"] = json!({ "type": "json_object" });
             }
+            privacy_routing(url, &mut body);
             let r = http.post(format!("{url}/chat/completions")).bearer_auth(key).header("X-Title", "n8r AI node").timeout(Duration::from_secs(180)).json(&body).send().await.map_err(|e| anyhow!("the model API isn't reachable ({e})"))?;
             let status = r.status();
             let v: Value = r.json().await.unwrap_or(Value::Null);
             if !status.is_success() {
-                bail!("model API HTTP {}: {}", status.as_u16(), v["error"]["message"].as_str().unwrap_or(""));
+                return Err(api_error(url, status.as_u16(), &v));
             }
             Ok((clean(v["choices"][0]["message"]["content"].as_str().unwrap_or("")), v["usage"]["cost"].as_f64().unwrap_or(0.0)))
         }
@@ -1018,7 +1113,8 @@ pub async fn complete(http: &reqwest::Client, backend: &Backend, messages: Vec<V
 async fn ask(http: &reqwest::Client, backend: &Backend, messages: Vec<Value>, tools: &[Value]) -> Result<(Value, Vec<Call>, f64)> {
     match backend {
         Backend::OpenAi { url, key, model } => {
-            let body = json!({ "model": model, "messages": messages, "tools": tools, "temperature": 0.2, "usage": { "include": true } });
+            let mut body = json!({ "model": model, "messages": messages, "tools": tools, "temperature": 0.2, "usage": { "include": true } });
+            privacy_routing(url, &mut body);
             let r = http
                 .post(format!("{url}/chat/completions"))
                 .bearer_auth(key)
@@ -1039,7 +1135,7 @@ async fn ask(http: &reqwest::Client, backend: &Backend, messages: Vec<Value>, to
                     401 | 403 => format!("the API key was rejected ({msg})"),
                     402 => format!("the API account is out of credit ({msg})"),
                     429 => format!("rate limited by the model API — try again shortly ({msg})"),
-                    c => format!("model API HTTP {c}: {msg}"),
+                    c => api_error(url, c, &json!({ "error": { "message": msg } })).to_string(),
                 });
             }
             let v: Value = serde_json::from_str(&text).context("the model API returned unreadable JSON")?;
@@ -1171,17 +1267,21 @@ async fn emit(tx: &Sender<Value>, v: Value) -> bool {
 /// browser goes away (the receiver is dropped).
 pub async fn run(state: Arc<AppState>, actor: Actor, req: ChatRequest, tx: Sender<Value>) {
     let settings = Settings::load(&state);
-    let backend = match Backend::from_settings(&state, &settings) {
-        Ok(b) => b,
-        Err(e) => {
-            emit(&tx, json!({ "type": "error", "message": e.to_string() })).await;
-            return;
-        }
-    };
     let saved = match state.db.get_workflow(&req.workflow_id) {
         Ok(Some(w)) => w,
         _ => {
             emit(&tx, json!({ "type": "error", "message": "workflow not found" })).await;
+            return;
+        }
+    };
+    // PHI status: the saved workflow or the draft may say PHI; only the saved one can vouch "no PHI".
+    let mut draft_settings = req.workflow.settings;
+    draft_settings.verified_no_phi = saved.settings.verified_no_phi;
+    let phi = settings.treat_as_phi(&saved.settings) || settings.treat_as_phi(&draft_settings);
+    let (backend, note) = match backend_for(&state, &settings, phi) {
+        Ok(b) => b,
+        Err(e) => {
+            emit(&tx, json!({ "type": "error", "message": e.to_string() })).await;
             return;
         }
     };
@@ -1191,17 +1291,16 @@ pub async fn run(state: Arc<AppState>, actor: Actor, req: ChatRequest, tx: Sende
         active: saved.active,
         nodes: req.workflow.nodes,
         connections: req.workflow.connections,
-        settings: req.workflow.settings,
+        settings: draft_settings,
         created_at: saved.created_at,
         updated_at: saved.updated_at,
     };
     let actor_label = format!("copilot via {}", actor.email);
-    if wf.settings.contains_phi && !backend.local() && !settings.cloud_baa {
-        emit(&tx, json!({ "type": "error", "message": "This workflow is tagged as containing PHI, and the cloud Copilot isn't approved for PHI. An admin can switch to a local model, or confirm a BAA in Settings → AI Copilot." })).await;
-        return;
+    if let Some(n) = &note {
+        emit(&tx, json!({ "type": "status", "text": n })).await;
     }
-    // Item values never go to a cloud model for PHI-tagged workflows.
-    let share = settings.share_data && !(wf.settings.contains_phi && !backend.local());
+    // Data (item values, test data, error bodies) only ever goes to a local model.
+    let share = settings.share_data && backend.local();
     let mut session = Session {
         state: state.clone(),
         wf,
@@ -1214,6 +1313,17 @@ pub async fn run(state: Arc<AppState>, actor: Actor, req: ChatRequest, tx: Sende
     let tools = tools(req.allow_run);
     let mut history = req.history;
     history.retain(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool")));
+    if !backend.local() {
+        // Earlier tool results may hold data seen by a local model: a cloud model only
+        // gets the conversation text.
+        history.retain(|m| m["role"] != "tool");
+        for m in history.iter_mut() {
+            if let Some(o) = m.as_object_mut() {
+                o.remove("tool_calls");
+            }
+        }
+        history.retain(|m| m["role"] == "user" || m["content"].as_str().is_some_and(|c| !c.trim().is_empty()));
+    }
     trim_history(&mut history);
     history.push(json!({ "role": "user", "content": req.message }));
 
@@ -1389,5 +1499,67 @@ mod tests {
         for t in tools(true) {
             assert_eq!(t["function"]["parameters"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn phi_routing_rules() {
+        use crate::models::WorkflowSettings;
+        let state = crate::test_state();
+        set_api_key(&state, Some("sk-test")).unwrap();
+        let mut s = Settings { backend: "openai".into(), ..Default::default() };
+        let plain = WorkflowSettings::default();
+        let verified = WorkflowSettings { verified_no_phi: true, ..Default::default() };
+        let tagged = WorkflowSettings { contains_phi: true, verified_no_phi: true, ..Default::default() };
+        // PHI by default: only verified workflows count as non-PHI; the PHI tag always wins
+        assert!(s.treat_as_phi(&plain));
+        assert!(!s.treat_as_phi(&verified));
+        assert!(s.treat_as_phi(&tagged));
+        s.phi_by_default = false;
+        assert!(!s.treat_as_phi(&plain));
+        assert!(s.treat_as_phi(&tagged));
+
+        // default route: PHI work falls back to the local model, with a note
+        let (b, note) = backend_for(&state, &s, true).unwrap();
+        assert!(b.local() && note.is_some());
+        let (b, note) = backend_for(&state, &s, false).unwrap();
+        assert!(!b.local() && note.is_none());
+        s.phi_route = "block".into();
+        assert!(backend_for(&state, &s, true).is_err());
+        // cloud for PHI needs the BAA confirmation, and the host on the PHI-approved list
+        s.phi_route = "cloud".into();
+        assert!(s.validate().is_err());
+        assert!(backend_for(&state, &s, true).is_err(), "no BAA → never cloud");
+        s.cloud_baa = true;
+        let e = backend_for(&state, &s, true).unwrap_err().to_string();
+        assert!(e.to_lowercase().contains("phi"), "{e}");
+        // settings saved before the option existed fall back to the local model
+        let old: Settings = serde_json::from_value(json!({ "backend": "openai", "cloudBaa": true })).unwrap();
+        assert_eq!(old.phi_route(), "local");
+    }
+
+    #[test]
+    fn openrouter_requests_require_zero_retention() {
+        let mut body = json!({ "model": "x" });
+        privacy_routing("https://openrouter.ai/api/v1", &mut body);
+        assert_eq!(body["provider"], json!({ "data_collection": "deny", "zdr": true }));
+        let mut other = json!({ "model": "x" });
+        privacy_routing("https://my-azure.openai.azure.com/openai/v1", &mut other);
+        assert!(other.get("provider").is_none(), "other APIs may reject unknown fields");
+        assert!(!is_openrouter("https://openrouter.ai.evil.example/api"));
+        let e = api_error("https://openrouter.ai/api/v1", 404, &json!({ "error": { "message": "No endpoints found matching your data policy" } })).to_string();
+        assert!(e.contains("zero data retention"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn cloud_context_hides_test_data() {
+        let mut s = session();
+        s.call("add_node", &json!({ "type": "manualTrigger", "name": "Start", "parameters": { "testData": [{ "mrn": "A100", "name": "Ann Lee" }] } })).await.unwrap();
+        let c = s.compact().to_string();
+        assert!(!c.contains("Ann Lee") && c.contains("hidden"), "{c}");
+        // the model echoing the placeholder back doesn't overwrite the real data
+        s.call("update_node", &json!({ "name": "Start", "parameters": { "testData": HIDDEN } })).await.unwrap();
+        assert!(s.wf.nodes[0].parameters["testData"].to_string().contains("Ann Lee"));
+        s.share = true;
+        assert!(s.compact().to_string().contains("Ann Lee"), "a local model with sharing on sees it");
     }
 }

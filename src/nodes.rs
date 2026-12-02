@@ -1138,7 +1138,7 @@ async fn exec_ai(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
                 _ => vec![],
             },
         };
-        let (value, cost) = crate::ai::run_task(ctx.state, ctx.workflow.settings.contains_phi, &task).await?;
+        let (value, cost) = crate::ai::run_task(ctx.state, &ctx.workflow.settings, &task).await?;
         let mut it = if item.is_object() { item } else { json!({ "value": item }) };
         set_path(&mut it, &field, value);
         if cost > 0.0 {
