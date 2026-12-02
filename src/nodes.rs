@@ -368,7 +368,36 @@ pub fn descriptions() -> &'static Vec<Value> {
                     {"name": "categories", "label": "Categories (classify, comma-separated)", "kind": "string", "default": "", "placeholder": "Hardware, Software, Access request, Other"},
                     {"name": "fields", "label": "Fields to extract (name → what it is)", "kind": "fields", "default": []},
                     {"name": "instructions", "label": "Instructions / prompt", "kind": "text", "default": ""},
-                    {"name": "outputField", "label": "Put the result in field", "kind": "string", "default": "ai"}
+                    {"name": "outputField", "label": "Put the result in field", "kind": "string", "default": "ai"},
+                    {"name": "localModel", "label": "Local model override (optional)", "kind": "string", "default": "", "placeholder": "qwen3:14b",
+                     "help": "Used instead of the default Ollama model when this node runs locally."},
+                    {"name": "cloudModel", "label": "Cloud model override (optional)", "kind": "string", "default": "", "placeholder": "anthropic/claude-sonnet-4.5",
+                     "help": "Used instead of the default cloud model when this workflow may use it (PHI protection decides)."}
+                ]
+            }),
+            json!({
+                "type": "aiAgent", "displayName": "AI Agent", "group": "action", "color": "#7c3aed",
+                "description": "A model that works on each item's prompt by calling tools — your workflows, a read-only database query, web GETs — until it has the answer.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "prompt", "label": "Prompt", "kind": "text", "default": "{{ $json.text }}",
+                     "help": "The task or question for this item. Expressions work, e.g. Ticket from {{ $json.from }}: {{ $json.text }}"},
+                    {"name": "system", "label": "Instructions (role, rules, answer format)", "kind": "text", "default": "",
+                     "placeholder": "You are the IT service desk triage agent. Answer in two sentences and end with the ticket priority."},
+                    {"name": "tools", "label": "Workflow tools", "kind": "agentTools", "default": [],
+                     "help": "Workflows the agent may run. Each needs a 'When Called by Another Workflow' trigger; it receives the model's arguments as its item (at least {query}) and its last node's output goes back to the model. Describe clearly when to use each."},
+                    {"name": "sqlCredentialId", "label": "Read-only SQL tool (PostgreSQL credential, optional)", "kind": "credential", "credentialType": "postgres", "default": "",
+                     "help": "Lets the agent run SELECT queries (up to 100 rows, 15 s). Runs in a READ ONLY transaction, so it can't change data. Prefer a database user with access to only what the agent needs."},
+                    {"name": "httpGet", "label": "Allow web GET requests (outbound policy applies)", "kind": "boolean", "default": false},
+                    {"name": "maxSteps", "label": "Max steps", "kind": "number", "default": 6, "help": "Model turns before it must answer (1–20)."},
+                    {"name": "memory", "label": "Memory", "kind": "options", "default": "none", "options": ["none","session"],
+                     "help": "session: remembers the last 20 messages per session key (stored encrypted)."},
+                    {"name": "sessionKey", "label": "Session key", "kind": "string", "default": "{{ $json.sessionId }}", "showFor": {"memory": ["session"]},
+                     "help": "e.g. the ticket number or the sender's address."},
+                    {"name": "outputField", "label": "Put the result in field", "kind": "string", "default": "agent",
+                     "help": "{output, steps[{tool, input, ok, result}], model, cost}"},
+                    {"name": "localModel", "label": "Local model override (optional)", "kind": "string", "default": "", "placeholder": "qwen3:14b"},
+                    {"name": "cloudModel", "label": "Cloud model override (optional)", "kind": "string", "default": "", "placeholder": "anthropic/claude-sonnet-4.5"}
                 ]
             }),
             json!({
@@ -568,6 +597,7 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
         }
         "sendEmail" => exec_send_email(ctx, input).await.map(|i| vec![i]),
         "ai" => exec_ai(ctx, input).await.map(|i| vec![i]),
+        "aiAgent" => exec_agent(ctx, input).await.map(|i| vec![i]),
         "sql" => exec_sql(ctx, input).await.map(|i| vec![i]),
         "postgres" => exec_postgres(ctx, input).await.map(|i| vec![i]),
         "sftp" => exec_sftp(ctx, input).await.map(|i| vec![i]),
@@ -1116,6 +1146,60 @@ async fn exec_directory(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
     Ok(out)
 }
 
+async fn exec_agent(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let field = {
+        let f = expr::value_to_string(&ctx.raw("outputField"));
+        if f.trim().is_empty() { "agent".to_string() } else { f.trim().to_string() }
+    };
+    let tools: Vec<crate::agent::WorkflowTool> = match ctx.raw("tools") {
+        Value::Array(a) => a
+            .iter()
+            .filter(|t| !t["workflowId"].as_str().unwrap_or("").is_empty())
+            .map(|t| {
+                let id = t["workflowId"].as_str().unwrap_or("").to_string();
+                let label = t["name"].as_str().filter(|n| !n.trim().is_empty()).map(String::from).or_else(|| ctx.state.db.get_workflow(&id).ok().flatten().map(|w| w.name)).unwrap_or_else(|| "workflow".into());
+                crate::agent::WorkflowTool {
+                    name: crate::agent::tool_name(&label),
+                    description: t["description"].as_str().filter(|d| !d.trim().is_empty()).map(String::from).unwrap_or_else(|| format!("Runs the '{label}' workflow.")),
+                    workflow_id: id,
+                }
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let mut seen = std::collections::HashSet::new();
+    for t in &tools {
+        if !seen.insert(t.name.clone()) || matches!(t.name.as_str(), "sql_query" | "http_get" | "current_time") {
+            bail!("two tools are both named '{}' — give them different names", t.name);
+        }
+    }
+    let sql = expr::value_to_string(&ctx.raw("sqlCredentialId"));
+    let memory = expr::value_to_string(&ctx.raw("memory")) == "session";
+    let mut out = vec![];
+    for (i, item) in each_item(input).into_iter().enumerate() {
+        let cfg = crate::agent::AgentConfig {
+            system: ctx.param_str("system", &item, i)?,
+            prompt: ctx.param_str("prompt", &item, i)?,
+            workflow_tools: tools.clone(),
+            sql_credential: if sql.trim().is_empty() { None } else { Some(sql.clone()) },
+            http_get: ctx.param_bool("httpGet"),
+            max_steps: ctx.param_f64("maxSteps", &item, i).unwrap_or(6.0).max(1.0) as usize,
+            session: if memory { Some(ctx.param_str("sessionKey", &item, i)?) } else { None },
+            local_model: ctx.param_str("localModel", &item, i)?,
+            cloud_model: ctx.param_str("cloudModel", &item, i)?,
+        };
+        if memory && cfg.session.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            bail!("memory is on but the session key is empty for item {i}");
+        }
+        let actx = crate::agent::Ctx { state: ctx.state, workflow: ctx.workflow, node_id: &ctx.node.id, depth: ctx.depth };
+        let res = crate::agent::run(&actx, &cfg).await?;
+        let mut it = if item.is_object() { item } else { json!({ "value": item }) };
+        set_path(&mut it, &field, res);
+        out.push(it);
+    }
+    Ok(out)
+}
+
 async fn exec_ai(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
     let op = expr::value_to_string(&ctx.raw("operation"));
     let field = {
@@ -1137,6 +1221,8 @@ async fn exec_ai(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
                     .collect(),
                 _ => vec![],
             },
+            local_model: ctx.param_str("localModel", &item, i)?,
+            cloud_model: ctx.param_str("cloudModel", &item, i)?,
         };
         let (value, cost) = crate::ai::run_task(ctx.state, &ctx.workflow.settings, &task).await?;
         let mut it = if item.is_object() { item } else { json!({ "value": item }) };

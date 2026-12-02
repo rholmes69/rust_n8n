@@ -48,6 +48,9 @@ pub struct AiTask {
     pub categories: Vec<String>,
     /// (name, description) for extract
     pub fields: Vec<(String, String)>,
+    /// Per-node model names (empty = the default model).
+    pub local_model: String,
+    pub cloud_model: String,
 }
 
 /// Runs one AI task. Returns the value to put on the item and the cost (USD).
@@ -56,6 +59,7 @@ pub async fn run_task(state: &AppState, wf: &crate::models::WorkflowSettings, ta
         bail!("there's no text to work on (check the Text parameter)");
     }
     let (backend, _) = backend_for(state, wf)?;
+    let backend = crate::agent::with_overrides(backend, &task.local_model, &task.cloud_model);
     let system = "You are a careful assistant inside a hospital IT automation tool. Use only the text you are given; \
 never invent facts. If the text doesn't contain something, say so (or use null).";
     let (prompt, json_mode) = match task.operation.as_str() {
