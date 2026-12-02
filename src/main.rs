@@ -8,6 +8,7 @@ mod copilot;
 mod crypto;
 mod db;
 mod data;
+mod documents;
 mod directory;
 mod engine;
 mod expr;

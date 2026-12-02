@@ -302,6 +302,70 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "extractDocument", "displayName": "Extract from Document", "group": "action", "color": "#0f766e",
+                "description": "Reads PDF, Word, PowerPoint, Excel/CSV, text and image files: text, pages, tables, slides, or one item per spreadsheet row. Scanned pages and photos are read by a vision model.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "fileField", "label": "File field", "kind": "string", "default": "file", "placeholder": "attachments.0",
+                     "help": "Where the file is: file (HTTP / Local Files / SFTP), attachments.0 (email), files.upload (webhook)."},
+                    {"name": "outputMode", "label": "Output", "kind": "options", "default": "auto", "options": ["auto","document","rows"],
+                     "help": "auto: spreadsheets and CSV become one item per row; everything else adds the extracted content to the item. document: always one result per file. rows: always rows."},
+                    {"name": "sheet", "label": "Sheet (name or number; empty = first, * = all)", "kind": "string", "default": ""},
+                    {"name": "headerRow", "label": "First row holds the column names", "kind": "boolean", "default": true},
+                    {"name": "ocr", "label": "Read scanned pages / images (OCR)", "kind": "options", "default": "auto", "options": ["auto","always","never"],
+                     "help": "auto: only pages without a text layer, and image files. Uses the vision model (Settings → AI Copilot) under the same PHI rules as the AI node."},
+                    {"name": "maxOcrPages", "label": "Max pages to OCR", "kind": "number", "default": 20},
+                    {"name": "outputField", "label": "Put the result in field", "kind": "string", "default": "document",
+                     "help": "PDF {text, pages[{page, text, ocr}], pageCount, metadata} · Word {text, paragraphs, tables} · PowerPoint {text, slides[{slide, text, notes}]} · image {text}."},
+                    {"name": "localModel", "label": "Local vision model override (optional)", "kind": "string", "default": "", "placeholder": "qwen2.5vl:7b"},
+                    {"name": "cloudModel", "label": "Cloud vision model override (optional)", "kind": "string", "default": ""}
+                ]
+            }),
+            json!({
+                "type": "convertToFile", "displayName": "Convert to File", "group": "action", "color": "#0f766e",
+                "description": "Turns items into an Excel, CSV, JSON or text file (for email attachments, SFTP, Local Files or HTTP uploads).",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "format", "label": "Format", "kind": "options", "default": "xlsx", "options": ["xlsx","csv","json","text"]},
+                    {"name": "mode", "label": "Files", "kind": "options", "default": "all", "options": ["all","each"],
+                     "help": "all: one file with every item as a row. each: one file per item (text: the Text below; others: that item)."},
+                    {"name": "fields", "label": "Columns (comma-separated; empty = all fields)", "kind": "string", "default": "", "showFor": {"format": ["xlsx","csv"]}},
+                    {"name": "sheetName", "label": "Sheet name", "kind": "string", "default": "Sheet1", "showFor": {"format": ["xlsx"]}},
+                    {"name": "delimiter", "label": "Delimiter", "kind": "options", "default": ",", "options": [",",";","tab","|"], "showFor": {"format": ["csv"]}},
+                    {"name": "text", "label": "Text", "kind": "text", "default": "{{ $json.text }}", "showFor": {"format": ["text"]}},
+                    {"name": "fileName", "label": "File name", "kind": "string", "default": "export.xlsx", "placeholder": "patients-{{ $today }}.xlsx"},
+                    {"name": "outputField", "label": "Put the file in field", "kind": "string", "default": "file"}
+                ]
+            }),
+            json!({
+                "type": "pdf", "displayName": "PDF", "group": "action", "color": "#b91c1c",
+                "description": "PDF page count and metadata, split into page ranges, keep some pages, or merge files into one PDF.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "info", "options": ["info","split","pages","merge"],
+                     "help": "split: one file per range (or per page). pages: one file with only those pages. merge: every incoming item's file, in order, into one PDF."},
+                    {"name": "fileField", "label": "File field", "kind": "string", "default": "file"},
+                    {"name": "ranges", "label": "Pages", "kind": "string", "default": "", "placeholder": "1-3, 5, 8-   (split: empty = every page)", "showFor": {"operation": ["split","pages"]}},
+                    {"name": "fileName", "label": "File name (merge / pages)", "kind": "string", "default": "", "placeholder": "merged.pdf", "showFor": {"operation": ["merge","pages"]}},
+                    {"name": "outputField", "label": "Put the file in field", "kind": "string", "default": "file", "showFor": {"operation": ["split","pages","merge"]}}
+                ]
+            }),
+            json!({
+                "type": "wordTemplate", "displayName": "Word Template", "group": "action", "color": "#1d4ed8",
+                "description": "Fills {{placeholders}} in a .docx template (body, headers, footers, tables) with item data and outputs the new document.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "templatePath", "label": "Template file (inside N8R_FILE_DIRS)", "kind": "string", "default": "", "placeholder": "templates\\letter.docx",
+                     "help": "Or leave empty and give the template in a field below."},
+                    {"name": "templateField", "label": "…or template in field", "kind": "string", "default": "template"},
+                    {"name": "valueMode", "label": "Values", "kind": "options", "default": "auto", "options": ["auto","manual"],
+                     "help": "auto: {{name}} takes $json.name ({{patient.mrn}} for nested fields). manual: the list below (expressions allowed)."},
+                    {"name": "values", "label": "Placeholder values", "kind": "fields", "default": [], "showFor": {"valueMode": ["manual"]}},
+                    {"name": "fileName", "label": "File name", "kind": "string", "default": "document.docx", "placeholder": "letter-{{ $json.mrn }}.docx"},
+                    {"name": "outputField", "label": "Put the file in field", "kind": "string", "default": "file"}
+                ]
+            }),
+            json!({
                 "type": "sftp", "displayName": "SFTP", "group": "action", "color": "#2f4f4f",
                 "description": "Lists, downloads, uploads, moves or deletes files on an SFTP server.",
                 "inputs": 1, "outputs": ["main"],
@@ -626,6 +690,10 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
         "postgres" => exec_postgres(ctx, input).await.map(|i| vec![i]),
         "sftp" => exec_sftp(ctx, input).await.map(|i| vec![i]),
         "localFiles" => exec_local_files(ctx, input).await.map(|i| vec![i]),
+        "extractDocument" => exec_extract_document(ctx, input).await.map(|i| vec![i]),
+        "convertToFile" => exec_convert_to_file(ctx, input).await.map(|i| vec![i]),
+        "pdf" => exec_pdf(ctx, input).await.map(|i| vec![i]),
+        "wordTemplate" => exec_word_template(ctx, input).await.map(|i| vec![i]),
         "teams" => exec_teams(ctx, input).await.map(|i| vec![i]),
         "slack" => exec_slack(ctx, input).await.map(|i| vec![i]),
         "fhir" => exec_fhir(ctx, input).await.map(|i| vec![i]),
@@ -1584,4 +1652,324 @@ mod tests {
         assert_eq!(normalize_cron("*/5 * * * *"), "0 */5 * * * *");
         assert!(normalize_cron("*/5 * * * *").parse::<cron::Schedule>().is_ok());
     }
+}
+
+// ------------------------------------------------------------------ documents
+
+fn get_path<'v>(v: &'v Value, path: &str) -> Option<&'v Value> {
+    let mut cur = v;
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        cur = match cur {
+            Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            other => other.get(part)?,
+        };
+    }
+    Some(cur)
+}
+
+/// CPU-heavy parsing off the async threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("document processing crashed: {e}"))?
+}
+
+async fn exec_extract_document(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    use crate::documents::{self as docs, Kind};
+    let field_in = expr::value_to_string(&ctx.raw("fileField"));
+    let field_out = {
+        let f = expr::value_to_string(&ctx.raw("outputField"));
+        if f.trim().is_empty() { "document".to_string() } else { f.trim().to_string() }
+    };
+    let mode = expr::value_to_string(&ctx.raw("outputMode"));
+    let ocr = expr::value_to_string(&ctx.raw("ocr"));
+    let header = ctx.param_bool("headerRow");
+    let max_ocr = ctx.param_f64("maxOcrPages", &json!({}), 0).unwrap_or(20.0).clamp(0.0, 500.0) as usize;
+    let mut out = vec![];
+    for (i, item) in each_item(input).into_iter().enumerate() {
+        let f = crate::files::from_item(&item, &field_in)?;
+        let kind = docs::kind_of(&f)?;
+        let (lm, cm) = (ctx.param_str("localModel", &item, i)?, ctx.param_str("cloudModel", &item, i)?);
+        let rows_mode = match mode.as_str() {
+            "rows" => true,
+            "document" => false,
+            _ => matches!(kind, Kind::Sheet | Kind::Csv),
+        };
+        if rows_mode {
+            let sheet = ctx.param_str("sheet", &item, i)?;
+            let bytes = f.bytes;
+            let tables: Vec<(String, Vec<Vec<Value>>)> = match kind {
+                Kind::Csv | Kind::Text => vec![(String::new(), blocking(move || docs::read_csv(&bytes, None)).await?)],
+                Kind::Sheet => {
+                    let all = sheet.trim() == "*";
+                    let pick = if all || !sheet.trim().is_empty() { sheet.clone() } else { "1".into() };
+                    blocking(move || docs::read_sheets(&bytes, if all { "" } else { &pick })).await?
+                }
+                Kind::Docx => {
+                    let v = blocking(move || docs::docx_extract(&bytes)).await?;
+                    let t = v["tables"].as_array().and_then(|t| t.first()).cloned().ok_or_else(|| anyhow!("the Word document has no table"))?;
+                    let rows: Vec<Vec<Value>> = serde_json::from_value(t)?;
+                    vec![(String::new(), rows)]
+                }
+                _ => bail!("rows output works with spreadsheets, CSV and Word tables, not this file"),
+            };
+            let multi = tables.len() > 1;
+            for (name, rows) in tables {
+                for mut r in docs::rows_to_items(rows, header) {
+                    if multi {
+                        r["_sheet"] = json!(name);
+                    }
+                    out.push(r);
+                }
+            }
+            continue;
+        }
+        let name = f.name.clone();
+        let bytes = f.bytes;
+        let mut result = match kind {
+            Kind::Pdf => {
+                let b2 = bytes.clone();
+                let pdf = blocking(move || docs::pdf_text(&b2)).await?;
+                let mut pages: Vec<Value> = pdf.pages.iter().enumerate().map(|(n, t)| json!({ "page": n + 1, "text": t, "ocr": false })).collect();
+                let mut notes = vec![];
+                let mut model = None;
+                let mut cost = 0.0;
+                if ocr != "never" {
+                    let todo: Vec<u32> = pdf.pages.iter().enumerate().filter(|(_, t)| ocr == "always" || t.trim().chars().count() < 25).map(|(n, _)| n as u32 + 1).take(max_ocr).collect();
+                    if pdf.pages.iter().filter(|t| ocr == "always" || t.trim().chars().count() < 25).count() > todo.len() {
+                        notes.push(format!("only the first {max_ocr} pages without text were read with OCR (Max pages to OCR)"));
+                    }
+                    for p in todo {
+                        let b3 = bytes.clone();
+                        let (imgs, skipped) = blocking(move || docs::pdf_page_images(&b3, p)).await?;
+                        notes.extend(skipped);
+                        if imgs.is_empty() {
+                            continue;
+                        }
+                        let (texts, label, c) = docs::ocr_images(ctx.state, &ctx.workflow.settings, &imgs, &lm, &cm).await?;
+                        cost += c;
+                        model = Some(label);
+                        let t = texts.join("\n\n");
+                        if !t.trim().is_empty() {
+                            pages[p as usize - 1] = json!({ "page": p, "text": t, "ocr": true });
+                        }
+                    }
+                }
+                let text = pages.iter().map(|p| p["text"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n\n");
+                let mut v = json!({ "text": text.trim(), "pages": pages, "pageCount": pdf.pages.len(), "metadata": pdf.metadata });
+                if let Some(m) = model {
+                    v["ocrModel"] = json!(m);
+                }
+                if cost > 0.0 {
+                    v["cost"] = json!(cost);
+                }
+                if !notes.is_empty() {
+                    v["notes"] = json!(notes);
+                }
+                v
+            }
+            Kind::Docx => blocking(move || docs::docx_extract(&bytes)).await?,
+            Kind::Pptx => blocking(move || docs::pptx_extract(&bytes)).await?,
+            Kind::Sheet => {
+                let sheets = blocking(move || docs::read_sheets(&bytes, "")).await?;
+                let mut m = Map::new();
+                for (n, rows) in sheets {
+                    m.insert(n, json!(docs::rows_to_items(rows, header)));
+                }
+                json!({ "sheets": m })
+            }
+            Kind::Csv => json!({ "rows": docs::rows_to_items(blocking(move || docs::read_csv(&bytes, None)).await?, header) }),
+            Kind::Image => {
+                if ocr == "never" {
+                    json!({ "text": "", "notes": ["OCR is off"] })
+                } else {
+                    let (texts, label, cost) = docs::ocr_images(ctx.state, &ctx.workflow.settings, &[(bytes, f.mime.clone())], &lm, &cm).await?;
+                    let mut v = json!({ "text": texts.join(""), "ocrModel": label });
+                    if cost > 0.0 {
+                        v["cost"] = json!(cost);
+                    }
+                    v
+                }
+            }
+            Kind::Text => json!({ "text": String::from_utf8_lossy(&bytes) }),
+        };
+        result["fileName"] = json!(name);
+        let mut it = if item.is_object() { item } else { json!({}) };
+        set_path(&mut it, &field_out, result);
+        out.push(it);
+    }
+    Ok(out)
+}
+
+async fn exec_convert_to_file(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    use crate::documents as docs;
+    let format = expr::value_to_string(&ctx.raw("format"));
+    let field = {
+        let f = expr::value_to_string(&ctx.raw("outputField"));
+        if f.trim().is_empty() { "file".to_string() } else { f.trim().to_string() }
+    };
+    let delim = match expr::value_to_string(&ctx.raw("delimiter")).as_str() {
+        ";" => b';',
+        "tab" => b'\t',
+        "|" => b'|',
+        _ => b',',
+    };
+    let items = each_item(input);
+    let first = items[0].clone();
+    let fields: Vec<String> = ctx.param_str("fields", &first, 0)?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let sheet = ctx.param_str("sheetName", &first, 0)?;
+    let ext = match format.as_str() {
+        "csv" => "csv",
+        "json" => "json",
+        "text" => "txt",
+        _ => "xlsx",
+    };
+    let name_for = |item: &Value, i: usize| -> Result<String> {
+        let n = ctx.param_str("fileName", item, i)?;
+        let n = n.trim();
+        Ok(if n.is_empty() { format!("export.{ext}") } else if !n.contains('.') { format!("{n}.{ext}") } else { n.to_string() })
+    };
+    let build = |rows: &[Value], item: &Value, i: usize| -> Result<Vec<u8>> {
+        Ok(match format.as_str() {
+            "csv" => docs::write_csv(rows, &docs::columns(rows, &fields), delim)?,
+            "json" => serde_json::to_vec_pretty(&if rows.len() == 1 && ctx.raw("mode") == "each" { rows[0].clone() } else { json!(rows) })?,
+            "text" => ctx.param_str("text", item, i)?.into_bytes(),
+            _ => docs::write_xlsx(rows, &docs::columns(rows, &fields), &sheet)?,
+        })
+    };
+    if expr::value_to_string(&ctx.raw("mode")) == "each" {
+        let mut out = vec![];
+        for (i, item) in items.iter().enumerate() {
+            let bytes = build(std::slice::from_ref(item), item, i)?;
+            let mut it = if item.is_object() { item.clone() } else { json!({}) };
+            set_path(&mut it, &field, crate::files::file_value(&name_for(item, i)?, None, &bytes));
+            out.push(it);
+        }
+        return Ok(out);
+    }
+    if format == "text" {
+        let text: Vec<String> = items.iter().enumerate().map(|(i, it)| ctx.param_str("text", it, i)).collect::<Result<_>>()?;
+        let mut it = json!({});
+        set_path(&mut it, &field, crate::files::file_value(&name_for(&first, 0)?, None, text.join("\n").as_bytes()));
+        return Ok(vec![it]);
+    }
+    let bytes = build(&items, &first, 0)?;
+    let mut it = json!({ "rows": items.len() });
+    set_path(&mut it, &field, crate::files::file_value(&name_for(&first, 0)?, None, &bytes));
+    Ok(vec![it])
+}
+
+async fn exec_pdf(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    use crate::documents as docs;
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let field_in = expr::value_to_string(&ctx.raw("fileField"));
+    let field_out = {
+        let f = expr::value_to_string(&ctx.raw("outputField"));
+        if f.trim().is_empty() { "file".to_string() } else { f.trim().to_string() }
+    };
+    let items = each_item(input);
+    if op == "merge" {
+        let mut pdfs = vec![];
+        for it in &items {
+            pdfs.push(crate::files::from_item(it, &field_in)?.bytes);
+        }
+        let n = pdfs.len();
+        let bytes = blocking(move || docs::pdf_merge(&pdfs)).await?;
+        let name = ctx.param_str("fileName", &items[0], 0)?;
+        let name = if name.trim().is_empty() { "merged.pdf".to_string() } else { name };
+        let pages = docs::pdf_page_count(&bytes)?;
+        let mut it = json!({ "merged": n, "pageCount": pages });
+        set_path(&mut it, &field_out, crate::files::file_value(&name, Some("application/pdf"), &bytes));
+        return Ok(vec![it]);
+    }
+    let mut out = vec![];
+    for (i, item) in items.into_iter().enumerate() {
+        let f = crate::files::from_item(&item, &field_in)?;
+        let stem = f.name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
+        let bytes = f.bytes;
+        let b2 = bytes.clone();
+        let count = blocking(move || docs::pdf_page_count(&b2)).await?;
+        match op.as_str() {
+            "info" => {
+                let b3 = bytes.clone();
+                let meta = blocking(move || {
+                    let doc = lopdf::Document::load_mem(&b3).map_err(|e| anyhow!("can't read the PDF: {e}"))?;
+                    Ok(json!({ "encrypted": doc.is_encrypted(), "version": doc.version }))
+                })
+                .await?;
+                let text = blocking(move || docs::pdf_text(&bytes)).await.ok();
+                let mut it = if item.is_object() { item } else { json!({}) };
+                it["pdf"] = json!({ "pageCount": count, "metadata": text.as_ref().map(|t| json!(t.metadata)).unwrap_or(json!({})),
+                                    "hasText": text.as_ref().map(|t| t.pages.iter().any(|p| p.trim().chars().count() >= 25)).unwrap_or(false),
+                                    "encrypted": meta["encrypted"], "version": meta["version"] });
+                out.push(it);
+            }
+            "split" | "pages" => {
+                let spec = ctx.param_str("ranges", &item, i)?;
+                let ranges = if spec.trim().is_empty() && op == "split" { (1..=count).map(|p| vec![p]).collect() } else { docs::parse_ranges(&spec, count)? };
+                let ranges = if op == "pages" { vec![ranges.concat()] } else { ranges };
+                for r in ranges {
+                    let (b4, keep) = (bytes.clone(), r.clone());
+                    let part = blocking(move || docs::pdf_keep_pages(&b4, &keep)).await?;
+                    let label = if r.len() == 1 { format!("p{}", r[0]) } else { format!("p{}-{}", r[0], r[r.len() - 1]) };
+                    let name = if op == "pages" && !ctx.param_str("fileName", &item, i)?.trim().is_empty() { ctx.param_str("fileName", &item, i)? } else { format!("{stem}_{label}.pdf") };
+                    let mut it = if item.is_object() { item.clone() } else { json!({}) };
+                    it["pages"] = json!(r);
+                    set_path(&mut it, &field_out, crate::files::file_value(&name, Some("application/pdf"), &part));
+                    out.push(it);
+                }
+            }
+            other => bail!("unknown operation '{other}'"),
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_word_template(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    let field_out = {
+        let f = expr::value_to_string(&ctx.raw("outputField"));
+        if f.trim().is_empty() { "file".to_string() } else { f.trim().to_string() }
+    };
+    let path = expr::value_to_string(&ctx.raw("templatePath"));
+    let from_disk = if path.trim().is_empty() {
+        None
+    } else {
+        let p = crate::files::resolve(&path, &crate::files::allowed_roots())?;
+        Some(tokio::fs::read(&p).await.with_context(|| format!("reading the template {}", crate::files::display(&p)))?)
+    };
+    let manual = expr::value_to_string(&ctx.raw("valueMode")) == "manual";
+    let mut out = vec![];
+    for (i, item) in each_item(input).into_iter().enumerate() {
+        let template = match &from_disk {
+            Some(b) => b.clone(),
+            None => crate::files::from_item(&item, &expr::value_to_string(&ctx.raw("templateField")))?.bytes,
+        };
+        let manual_vals: Vec<(String, String)> = if manual {
+            match ctx.param("values", &item, i)? {
+                Value::Array(a) => a.iter().map(|f| (f["name"].as_str().unwrap_or("").trim().to_string(), expr::value_to_string(&f["value"]))).collect(),
+                _ => vec![],
+            }
+        } else {
+            vec![]
+        };
+        let it2 = item.clone();
+        let (bytes, missing) = blocking(move || {
+            let lookup = |key: &str| -> Option<String> {
+                if manual {
+                    manual_vals.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+                } else {
+                    get_path(&it2, key.trim_start_matches("$json.")).filter(|v| !v.is_null()).map(expr::value_to_string)
+                }
+            };
+            crate::documents::docx_fill(&template, &lookup)
+        })
+        .await?;
+        let name = ctx.param_str("fileName", &item, i)?;
+        let name = if name.trim().is_empty() { "document.docx".to_string() } else if name.to_lowercase().ends_with(".docx") { name } else { format!("{name}.docx") };
+        let mut it = if item.is_object() { item } else { json!({}) };
+        set_path(&mut it, &field_out, crate::files::file_value(&name, None, &bytes));
+        if !missing.is_empty() {
+            it["missingPlaceholders"] = json!(missing);
+        }
+        out.push(it);
+    }
+    Ok(out)
 }
