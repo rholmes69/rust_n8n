@@ -10,7 +10,7 @@ tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["set-header", "limit", "trace"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 rhai = { version = "1", features = ["serde", "sync"] }
@@ -52,6 +52,14 @@ mysql_async = { version = "0.36", default-features = false, features = ["minimal
 russh = { version = "0.54", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "2"
 ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
+pdf-extract = "0.12.1"
+lopdf = "0.42"
+calamine = { version = "0.39", features = ["chrono"] }
+rust_xlsxwriter = "0.105.0"
+csv = "1.4.0"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+png = "0.18.1"
+flate2 = "1.1.11"
 
 [dev-dependencies]
 

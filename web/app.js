@@ -1459,6 +1459,8 @@ async function copilotSettingsCard(isAdmin) {
     ...cb('shareData', 'Let a local model see item values from runs', 'Only ever applies to the local (Ollama) model. Cloud models never receive item values, test data or response bodies — only the workflow\'s structure and field names.'),
     h('label', {}, 'Speech-to-text server (local Whisper) — optional'), inp('whisperUrl', 'http://127.0.0.1:8080/inference  or  http://127.0.0.1:8000/v1/audio/transcriptions'),
     h('label', {}, 'Whisper model (OpenAI-compatible servers)'), inp('whisperModel', 'whisper-1'),
+    h('label', {}, 'Vision model for scanned documents (Ollama)'), inp('visionModel', 'qwen2.5vl:7b'),
+    h('div', { class: 'help' }, 'Reads scanned PDF pages and photos in Extract from Document. Install with `ollama pull qwen2.5vl:7b`. With a cloud model allowed for the workflow, the cloud model (or the node\'s override) is used instead — it must accept images.'),
     h('div', { class: 'help' }, 'Enables 🎤 and 👂 hands-free in the Copilot with audio transcribed on your own server (whisper.cpp or faster-whisper). Audio isn\'t stored.'),
     h('h4', { style: { marginBottom: '4px' } }, '🛡 PHI protection (cloud models)'),
     ...cb('phiByDefault', 'Treat every workflow as containing PHI', 'Recommended. Cloud AI is only used on workflows an admin has marked "Verified: no PHI" (workflow panel). Turn off to rely on the "Contains PHI" tag alone.'),

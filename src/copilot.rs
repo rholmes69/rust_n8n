@@ -57,6 +57,8 @@ pub struct Settings {
     /// `/v1/audio/transcriptions`). Empty = off.
     pub whisper_url: String,
     pub whisper_model: String,
+    /// Ollama vision model for reading scanned pages and photos (Extract from Document).
+    pub vision_model: String,
 }
 
 impl Default for Settings {
@@ -74,6 +76,7 @@ impl Default for Settings {
             phi_by_default: true,
             whisper_url: String::new(),
             whisper_model: "whisper-1".into(),
+            vision_model: "qwen2.5vl:7b".into(),
         }
     }
 }
@@ -1061,6 +1064,11 @@ Rules:\n\
   files.<field>, httpRequest downloads (responseFormat auto/file) $json.file, sftp download $json.file, localFiles \
   (operation list|read|write|move|delete|mkdir; path inside N8R_FILE_DIRS; fileField). httpRequest bodyType file \
   uploads a file.
+- Documents: extractDocument (fileField; PDF/Word/PowerPoint/Excel/CSV/images; outputMode auto = spreadsheet rows \
+  as items, otherwise $json.document {{text, pages|paragraphs|tables|slides}}; ocr auto|always|never for scans), \
+  convertToFile (format xlsx|csv|json|text, mode all|each, fileName) → $json.file, pdf (operation info|split|pages|merge, \
+  ranges \"1-3, 5\"), wordTemplate (templatePath inside N8R_FILE_DIRS or templateField; {{{{placeholders}}}} from item \
+  fields) → $json.file. Typical: emailTrigger → extractDocument (fileField attachments.0) → ai/aiAgent.
 - AI Agent (type aiAgent): prompt (per item), system (instructions), tools = list of {{workflow (name or id; it must \
   start with workflowTrigger), name, description}}, sqlCredentialId (postgres, read-only SELECTs), httpGet, maxSteps, \
   memory none|session with sessionKey; result in $json.agent.output. Use it when the task needs lookups or several \
