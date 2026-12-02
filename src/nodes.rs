@@ -164,6 +164,29 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "postgresTrigger", "displayName": "Postgres Trigger", "group": "trigger", "color": "#336791",
+                "description": "Starts the workflow when rows change in PostgreSQL (instant, via LISTEN/NOTIFY) or when new rows appear (polling).",
+                "inputs": 0, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "PostgreSQL credential", "kind": "credential", "credentialType": "postgres", "default": ""},
+                    {"name": "mode", "label": "Listen for", "kind": "options", "default": "rowChanges", "options": ["rowChanges","channel","poll"],
+                     "help": "rowChanges: n8r adds a trigger to the table that notifies it instantly (the credential's user must own the table). channel: LISTEN to a channel your own database code NOTIFYs. poll: check for rows newer than the last one seen (works with read-only access, nothing is installed)."},
+                    {"name": "schema", "label": "Schema", "kind": "string", "default": "public", "rerender": true, "showFor": {"mode": ["rowChanges","poll"]}},
+                    {"name": "table", "label": "Table", "kind": "pgTable", "default": "", "showFor": {"mode": ["rowChanges","poll"]}},
+                    {"name": "events", "label": "Events", "kind": "options", "default": "insert", "options": ["insert","update","delete","insert+update","all"], "showFor": {"mode": ["rowChanges"]},
+                     "help": "Item: {op, schema, table, new, old}. Rows bigger than ~8 KB arrive as {op, table, truncated: true, key} — look the row up by its key."},
+                    {"name": "removeOnDeactivate", "label": "Remove the database trigger when the workflow is deactivated", "kind": "boolean", "default": true, "showFor": {"mode": ["rowChanges"]}},
+                    {"name": "channel", "label": "Channel", "kind": "string", "default": "", "placeholder": "orders_changed", "showFor": {"mode": ["channel"]},
+                     "help": "Item: {channel, payload (parsed JSON when it is JSON), pid}."},
+                    {"name": "cursorColumn", "label": "Column that increases with each new row", "kind": "pgColumns", "default": "", "placeholder": "id or updated_at", "showFor": {"mode": ["poll"]},
+                     "help": "Rows with a value above the last one seen start the workflow (one execution per batch, rows in ascending order)."},
+                    {"name": "pollSeconds", "label": "Check every (seconds)", "kind": "number", "default": 60, "showFor": {"mode": ["poll"]}, "help": "Minimum 10."},
+                    {"name": "batchSize", "label": "Max rows per execution", "kind": "number", "default": 100, "showFor": {"mode": ["poll"]}},
+                    {"name": "firstRun", "label": "When first activated", "kind": "options", "default": "newOnly", "options": ["newOnly","existingRows"], "showFor": {"mode": ["poll"]},
+                     "help": "newOnly: start from the current newest row. existingRows: process the rows already in the table too."}
+                ]
+            }),
+            json!({
                 "type": "sendEmail", "displayName": "Send Email", "group": "action", "color": "#0072c6",
                 "description": "Sends an email through SMTP for each incoming item.",
                 "inputs": 1, "outputs": ["main"],
@@ -533,6 +556,15 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
             let opt = crate::messaging::ImapOptions { mailbox: expr::value_to_string(&ctx.raw("mailbox")), mark_read: false, after_uid: None, max: 5 };
             let (items, _, _) = crate::messaging::fetch_new_mail(ctx.state, &cred, &opt, ctx.workflow.settings.contains_phi).await?;
             Ok(vec![items])
+        }
+        "postgresTrigger" => {
+            if !input.is_empty() {
+                return Ok(vec![input]);
+            }
+            // Test run: a sample event built from the table, nothing installed or advanced.
+            let (_, cred) = credential_of(ctx, &["postgres"])?;
+            let cfg = crate::postgres::TriggerConfig::from_params(&ctx.node.parameters);
+            Ok(vec![crate::postgres::sample(ctx.state, &cred, ctx.workflow.settings.contains_phi, &cfg).await?])
         }
         "sendEmail" => exec_send_email(ctx, input).await.map(|i| vec![i]),
         "ai" => exec_ai(ctx, input).await.map(|i| vec![i]),

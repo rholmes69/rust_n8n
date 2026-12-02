@@ -28,10 +28,29 @@ pub fn sync(state: Arc<AppState>, wf: &Workflow) {
             h.abort();
         }
     }
+    // Postgres Triggers: remove row triggers n8r installed for nodes that no longer
+    // listen, then (re)start the active ones.
+    let pg_nodes: Vec<(String, crate::postgres::TriggerConfig)> = if wf.active {
+        wf.nodes
+            .iter()
+            .filter(|n| n.node_type == "postgresTrigger" && !n.disabled)
+            .map(|n| (n.id.clone(), crate::postgres::TriggerConfig::from_params(&n.parameters)))
+            .collect()
+    } else {
+        vec![]
+    };
+    let keep: Vec<(String, String, String)> = pg_nodes.iter().filter(|(_, c)| c.mode == "rowChanges").map(|(id, c)| (id.clone(), c.schema.clone(), c.table.clone())).collect();
+    let pg_task = {
+        let (st, wf_id) = (state.clone(), wf.id.clone());
+        tokio::spawn(async move {
+            crate::postgres::cleanup(st.clone(), wf_id.clone(), keep).await;
+            futures::future::join_all(pg_nodes.into_iter().map(|(node_id, cfg)| crate::postgres::run_trigger(st.clone(), wf_id.clone(), node_id, cfg))).await;
+        })
+    };
     if !wf.active {
         return;
     }
-    let mut handles = vec![];
+    let mut handles = vec![pg_task];
     for node in wf.nodes.iter().filter(|n| n.node_type == "schedule" && !n.disabled) {
         let expr = nodes::normalize_cron(node.parameters.get("cron").and_then(|v| v.as_str()).unwrap_or(""));
         let schedule = match cron::Schedule::from_str(&expr) {

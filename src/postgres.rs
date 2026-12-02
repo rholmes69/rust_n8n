@@ -421,6 +421,320 @@ pub fn split_list(s: &str) -> Vec<String> {
     s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }
 
+// ------------------------------------------------------------------ Postgres Trigger
+
+/// Configuration of one Postgres Trigger node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerConfig {
+    pub cred_id: String,
+    /// rowChanges | channel | poll
+    pub mode: String,
+    pub schema: String,
+    pub table: String,
+    pub events: Vec<&'static str>,
+    pub channel: String,
+    pub cursor: String,
+    pub poll_secs: u64,
+    pub first_run: String,
+    pub batch: usize,
+    pub remove_on_deactivate: bool,
+}
+
+impl TriggerConfig {
+    pub fn from_params(p: &serde_json::Map<String, Value>) -> Self {
+        let g = |k: &str, d: &str| p.get(k).map(crate::expr::value_to_string).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| d.to_string()).trim().to_string();
+        let num = |k: &str, d: f64| p.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(d);
+        let events = match g("events", "all").as_str() {
+            "insert" => vec!["INSERT"],
+            "update" => vec!["UPDATE"],
+            "delete" => vec!["DELETE"],
+            "insert+update" => vec!["INSERT", "UPDATE"],
+            _ => vec!["INSERT", "UPDATE", "DELETE"],
+        };
+        TriggerConfig {
+            cred_id: g("credentialId", ""),
+            mode: g("mode", "rowChanges"),
+            schema: g("schema", "public"),
+            table: g("table", ""),
+            events,
+            channel: g("channel", ""),
+            cursor: g("cursorColumn", ""),
+            poll_secs: num("pollSeconds", 60.0).clamp(10.0, 86_400.0) as u64,
+            first_run: g("firstRun", "newOnly"),
+            batch: num("batchSize", 100.0).clamp(1.0, 1000.0) as usize,
+            remove_on_deactivate: !matches!(p.get("removeOnDeactivate"), Some(Value::Bool(false))),
+        }
+    }
+}
+
+/// Channel / function / trigger name n8r uses for one node: stable and short (Postgres names max 63 bytes).
+pub fn object_name(wf_id: &str, node_id: &str) -> String {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(format!("{wf_id}:{node_id}").as_bytes());
+    format!("n8r_{}", &hex::encode(h)[..16])
+}
+
+fn lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// SQL that creates the notify function and the row trigger on the table.
+pub fn trigger_ddl(schema: &str, table: &str, name: &str, events: &[&str], pk: &[String]) -> String {
+    let keys = if pk.is_empty() { "NULL".to_string() } else { format!("ARRAY[{}]::text[]", pk.iter().map(|k| lit(k)).collect::<Vec<_>>().join(", ")) };
+    let func = qualified(schema, name);
+    format!(
+        r#"CREATE OR REPLACE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $n8r$
+DECLARE
+  payload text;
+  r jsonb;
+  keys text[] := {keys};
+BEGIN
+  payload := json_build_object('op', TG_OP, 'schema', TG_TABLE_SCHEMA, 'table', TG_TABLE_NAME,
+    'new', CASE WHEN TG_OP <> 'DELETE' THEN row_to_json(NEW) END,
+    'old', CASE WHEN TG_OP <> 'INSERT' THEN row_to_json(OLD) END)::text;
+  IF octet_length(payload) > 7900 THEN
+    -- NOTIFY payloads are limited to 8000 bytes: send the key only
+    r := CASE WHEN TG_OP = 'DELETE' THEN to_jsonb(OLD) ELSE to_jsonb(NEW) END;
+    payload := json_build_object('op', TG_OP, 'schema', TG_TABLE_SCHEMA, 'table', TG_TABLE_NAME, 'truncated', true,
+      'key', (SELECT jsonb_object_agg(k, r -> k) FROM unnest(keys) AS k))::text;
+  END IF;
+  PERFORM pg_notify({chan}, payload);
+  RETURN NULL;
+END
+$n8r$;
+DROP TRIGGER IF EXISTS {trig} ON {tbl};
+CREATE TRIGGER {trig} AFTER {ev} ON {tbl} FOR EACH ROW EXECUTE FUNCTION {func}();"#,
+        chan = lit(name),
+        trig = ident(name),
+        tbl = qualified(schema, table),
+        ev = events.join(" OR "),
+    )
+}
+
+pub fn drop_ddl(schema: &str, table: &str, name: &str) -> String {
+    format!("DROP TRIGGER IF EXISTS {} ON {}; DROP FUNCTION IF EXISTS {}();", ident(name), qualified(schema, table), qualified(schema, name))
+}
+
+/// Settings key that remembers an installed trigger (so it can be removed later).
+fn installed_key(wf_id: &str, node_id: &str) -> String {
+    format!("pgtrigger:installed:{wf_id}:{node_id}")
+}
+
+/// Installs the row trigger. Returns the channel to LISTEN on.
+async fn install(state: &AppState, client: &tokio_postgres::Client, wf_id: &str, node_id: &str, cfg: &TriggerConfig) -> Result<String> {
+    if cfg.table.is_empty() {
+        bail!("choose a table");
+    }
+    let table = cols_table_name(client, &cfg.schema, &cfg.table).await?;
+    let cols = table_columns(client, &cfg.schema, &table).await?;
+    let pk: Vec<String> = cols.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
+    let name = object_name(wf_id, node_id);
+    client
+        .batch_execute(&trigger_ddl(&cfg.schema, &table, &name, &cfg.events, &pk))
+        .await
+        .map_err(|e| anyhow!("could not create the trigger on {}.{table} (the user needs to own the table): {}", cfg.schema, pg_err(&e)))?;
+    state.db.set_setting(
+        &installed_key(wf_id, node_id),
+        &json!({ "credentialId": cfg.cred_id, "schema": cfg.schema, "table": table, "name": name, "remove": cfg.remove_on_deactivate }).to_string(),
+    )?;
+    Ok(name)
+}
+
+/// Removes triggers n8r installed for nodes of `wf_id` that are no longer listening
+/// (`keep` = node ids still active with an identical table).
+pub async fn cleanup(state: std::sync::Arc<AppState>, wf_id: String, keep: Vec<(String, String, String)>) {
+    let prefix = format!("pgtrigger:installed:{wf_id}:");
+    let Ok(rows) = state.db.settings_with_prefix(&prefix) else { return };
+    for (key, val) in rows {
+        let node_id = key[prefix.len()..].to_string();
+        let v: Value = serde_json::from_str(&val).unwrap_or_default();
+        let (schema, table) = (v["schema"].as_str().unwrap_or("").to_string(), v["table"].as_str().unwrap_or("").to_string());
+        if keep.iter().any(|(n, s, t)| *n == node_id && *s == schema && t.eq_ignore_ascii_case(&table)) {
+            continue;
+        }
+        // only forget the record if a newly started listener hasn't replaced it meanwhile
+        let forget = |st: &AppState| {
+            if st.db.get_setting(&key).ok().flatten().as_deref() == Some(val.as_str()) {
+                let _ = st.db.delete_setting(&key);
+            }
+        };
+        if v["remove"] == false {
+            forget(&state);
+            continue;
+        }
+        let res = async {
+            let (_, cred) = state.load_credential_quiet(v["credentialId"].as_str().unwrap_or(""))?;
+            let client = connect(&state, &cred, false).await?;
+            client.batch_execute(&drop_ddl(&schema, &table, v["name"].as_str().unwrap_or(""))).await.map_err(|e| anyhow!("{}", pg_err(&e)))?;
+            anyhow::Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tracing::info!("removed n8r trigger from {schema}.{table} (workflow {wf_id})");
+                forget(&state);
+            }
+            Err(e) => {
+                let msg = format!("could not remove the n8r trigger from {schema}.{table}: {e:#}");
+                tracing::warn!("{msg}");
+                state.audit("postgres-trigger", "trigger.error", &wf_id, &msg, None);
+            }
+        }
+    }
+}
+
+fn notification_item(cfg: &TriggerConfig, n: &tokio_postgres::Notification) -> Value {
+    let parsed: Option<Value> = serde_json::from_str(n.payload()).ok();
+    if cfg.mode == "rowChanges" {
+        parsed.unwrap_or_else(|| json!({ "payload": n.payload() }))
+    } else {
+        json!({ "channel": n.channel(), "payload": parsed.unwrap_or_else(|| Value::String(n.payload().to_string())), "pid": n.process_id() })
+    }
+}
+
+/// Runs one Postgres Trigger node while its workflow is active: LISTEN (reconnecting
+/// with back-off) or poll. Errors are logged and audited once per distinct message.
+pub async fn run_trigger(state: std::sync::Arc<AppState>, wf_id: String, node_id: String, cfg: TriggerConfig) {
+    let mut last_error = String::new();
+    let mut backoff = 5u64;
+    loop {
+        let started = std::time::Instant::now();
+        let res = if cfg.mode == "poll" { poll_loop(&state, &wf_id, &node_id, &cfg).await } else { listen_once(&state, &wf_id, &node_id, &cfg).await };
+        match res {
+            Ok(()) => return, // workflow no longer active
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg != last_error {
+                    tracing::warn!("postgres trigger of workflow {wf_id}: {msg}");
+                    state.audit("postgres-trigger", "trigger.error", &wf_id, &msg, None);
+                    last_error = msg;
+                }
+            }
+        }
+        if started.elapsed() > std::time::Duration::from_secs(120) {
+            backoff = 5; // it had been working: retry quickly
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(300);
+    }
+}
+
+fn active_workflow(state: &AppState, wf_id: &str) -> Result<Option<crate::models::Workflow>> {
+    Ok(state.db.get_workflow(wf_id)?.filter(|w| w.active))
+}
+
+async fn listen_once(state: &AppState, wf_id: &str, node_id: &str, cfg: &TriggerConfig) -> Result<()> {
+    let Some(wf) = active_workflow(state, wf_id)? else { return Ok(()) };
+    let (_, cred) = state.load_credential_quiet(&cfg.cred_id)?;
+    let host = cred["host"].as_str().unwrap_or("").trim().to_string();
+    Policy::load(state).check_host(&host, wf.settings.contains_phi)?;
+    let (client, mut rx) = tokio::time::timeout(std::time::Duration::from_secs(30), crate::data::pg_listener(&cred))
+        .await
+        .map_err(|_| anyhow!("PostgreSQL: connection timed out"))??;
+    let channel = if cfg.mode == "rowChanges" {
+        install(state, &client, wf_id, node_id, cfg).await?
+    } else {
+        if cfg.channel.is_empty() {
+            bail!("enter the channel name to listen on");
+        }
+        cfg.channel.clone()
+    };
+    client.batch_execute(&format!("LISTEN {}", ident(&channel))).await.map_err(|e| anyhow!("LISTEN failed: {}", pg_err(&e)))?;
+    tracing::info!("postgres trigger of workflow {wf_id} listening on channel {channel}");
+    // keep-alive: notices a dead connection even when nothing happens
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(120));
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some(n) = msg else { bail!("the connection to PostgreSQL was lost; reconnecting") };
+                let Some(wf) = active_workflow(state, wf_id)? else { return Ok(()) };
+                crate::jobs::enqueue(state, &wf, "postgres", Some(node_id), Some(&vec![notification_item(cfg, &n)]), "postgres-trigger")?;
+            }
+            _ = tick.tick() => {
+                if active_workflow(state, wf_id)?.is_none() {
+                    return Ok(());
+                }
+                client.simple_query("SELECT 1").await.map_err(|e| anyhow!("the connection to PostgreSQL was lost ({e}); reconnecting"))?;
+            }
+        }
+    }
+}
+
+fn cursor_key(wf_id: &str, node_id: &str) -> String {
+    format!("pgtrigger:cursor:{wf_id}:{node_id}")
+}
+
+async fn poll_loop(state: &AppState, wf_id: &str, node_id: &str, cfg: &TriggerConfig) -> Result<()> {
+    let Some(wf) = active_workflow(state, wf_id)? else { return Ok(()) };
+    let (_, cred) = state.load_credential_quiet(&cfg.cred_id)?;
+    let client = connect(state, &cred, wf.settings.contains_phi).await?;
+    // errors (e.g. a dropped connection) return to run_trigger, which reconnects
+    loop {
+        let Some(wf) = active_workflow(state, wf_id)? else { return Ok(()) };
+        let rows = poll_once(state, &client, wf_id, node_id, cfg).await?;
+        if !rows.is_empty() {
+            crate::jobs::enqueue(state, &wf, "postgres", Some(node_id), Some(&rows), "postgres-trigger")?;
+            if rows.len() == cfg.batch {
+                continue; // more waiting: fetch the next batch straight away
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(cfg.poll_secs)).await;
+    }
+}
+
+/// New rows since the stored cursor (ascending by the cursor column). Advances the cursor.
+pub async fn poll_once(state: &AppState, client: &tokio_postgres::Client, wf_id: &str, node_id: &str, cfg: &TriggerConfig) -> Result<Vec<Value>> {
+    if cfg.table.is_empty() || cfg.cursor.is_empty() {
+        bail!("choose a table and the column that grows with each new row (e.g. id or updated_at)");
+    }
+    let table = cols_table_name(client, &cfg.schema, &cfg.table).await?;
+    let cols = table_columns(client, &cfg.schema, &table).await?;
+    let col = find_col(&cols, &cfg.cursor)?.name.clone();
+    let qt = qualified(&cfg.schema, &table);
+    let key = cursor_key(wf_id, node_id);
+    let saved: Value = state.db.get_setting(&key)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // the cursor belongs to one table+column; reset it when those change
+    let same = saved["table"] == format!("{}.{table}", cfg.schema) && saved["column"] == col.as_str();
+    let cursor = if same { saved["value"].clone() } else { Value::Null };
+    let rows = if cursor.is_null() {
+        if cfg.first_run == "newOnly" {
+            let max = pg_exec(client, &format!("SELECT max({}) AS m FROM {qt}", ident(&col)), &[], true, 1).await?;
+            let m = max.first().map(|r| r["m"].clone()).unwrap_or(Value::Null);
+            state.db.set_setting(&key, &json!({ "table": format!("{}.{table}", cfg.schema), "column": col, "value": m }).to_string())?;
+            if !m.is_null() {
+                return Ok(vec![]);
+            }
+        }
+        pg_exec(client, &format!("SELECT * FROM {qt} WHERE {0} IS NOT NULL ORDER BY {0} LIMIT {1}", ident(&col), cfg.batch), &[], true, cfg.batch).await?
+    } else {
+        pg_exec(client, &format!("SELECT * FROM {qt} WHERE {0} > $1 ORDER BY {0} LIMIT {1}", ident(&col), cfg.batch), &[cursor], true, cfg.batch).await?
+    };
+    if let Some(last) = rows.last() {
+        state.db.set_setting(&key, &json!({ "table": format!("{}.{table}", cfg.schema), "column": col, "value": last[&col] }).to_string())?;
+    }
+    Ok(rows)
+}
+
+/// Test run from the editor: shows what an event will look like without changing anything.
+pub async fn sample(state: &AppState, cred: &Value, phi: bool, cfg: &TriggerConfig) -> Result<Vec<Value>> {
+    let client = connect(state, cred, phi).await?;
+    if cfg.mode == "channel" {
+        return Ok(vec![json!({ "channel": cfg.channel, "payload": { "example": true }, "pid": 0 })]);
+    }
+    let table = cols_table_name(&client, &cfg.schema, &cfg.table).await?;
+    let cols = table_columns(&client, &cfg.schema, &table).await?;
+    let qt = qualified(&cfg.schema, &table);
+    if cfg.mode == "poll" {
+        let col = find_col(&cols, &cfg.cursor)?.name.clone();
+        return pg_exec(&client, &format!("SELECT * FROM {qt} WHERE {0} IS NOT NULL ORDER BY {0} DESC LIMIT 5", ident(&col)), &[], true, 5).await;
+    }
+    let row = pg_exec(&client, &format!("SELECT * FROM {qt} LIMIT 1"), &[], true, 1).await?.pop().unwrap_or(json!({}));
+    Ok(vec![json!({ "op": cfg.events[0], "schema": cfg.schema, "table": table,
+                    "new": if cfg.events[0] == "DELETE" { Value::Null } else { row.clone() },
+                    "old": if cfg.events[0] == "INSERT" { Value::Null } else { row } })])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +790,19 @@ mod tests {
         assert!(update_sql("t", &vals, &["Name".into()], false).is_err(), "match column missing from item");
         assert!(row_values(&json!({"nope": 1}), None, &cols()).is_err());
         assert!(row_values(&json!({}), Some(&[("bad col".into(), json!(1))]), &cols()).is_err());
+    }
+
+    #[test]
+    fn trigger_names_and_ddl() {
+        let n = object_name("wf1", "node1");
+        assert!(n.starts_with("n8r_") && n.len() == 20);
+        assert_eq!(n, object_name("wf1", "node1"));
+        assert_ne!(n, object_name("wf1", "node2"));
+        let ddl = trigger_ddl("public", "pat'ients", &n, &["INSERT", "UPDATE"], &["id".into()]);
+        assert!(ddl.contains(r#"AFTER INSERT OR UPDATE ON "public"."pat'ients""#));
+        assert!(ddl.contains("ARRAY['id']::text[]"));
+        assert!(ddl.contains(&format!("pg_notify('{n}', payload)")));
+        let cfg = TriggerConfig::from_params(json!({"mode": "poll", "events": "insert", "pollSeconds": "1", "removeOnDeactivate": false}).as_object().unwrap());
+        assert_eq!((cfg.poll_secs, cfg.events.clone(), cfg.remove_on_deactivate, cfg.schema.as_str()), (10, vec!["INSERT"], false, "public"));
     }
 }

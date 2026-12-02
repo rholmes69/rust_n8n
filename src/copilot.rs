@@ -940,7 +940,9 @@ Rules:\n\
 - Use {{{{ $vars.KEY }}}} for environment-specific values such as base URLs (list_variables); never for secrets.\n\
 - Messaging: sendEmail (smtp credential; to/cc/subject/body, format text|html), teams (teamsWebhook credential; title, \
   text, facts list, buttonText/buttonUrl), slack (slackWebhook or slackBot credential; channel for bots, text), \
-  emailTrigger (imap credential) starts a workflow per new email ({{{{ $json.subject }}}}, from, text). Never put PHI in \
+  emailTrigger (imap credential) starts a workflow per new email ({{{{ $json.subject }}}}, from, text). \
+  postgresTrigger (postgres credential): mode rowChanges (schema, table, events insert|update|delete|insert+update|all; \
+  item {{op, table, new, old}}), channel (channel; item {{channel, payload}}) or poll (table, cursorColumn, pollSeconds). Never put PHI in \
   Teams/Slack messages unless the workflow is tagged PHI and the host is approved for it.\n\
 - Data: sql (postgres/mysql/mssql credential; operation select|execute; query with placeholders $1 / ? / @P1 and \
   values in the `params` list — never build SQL text from expressions). For PostgreSQL prefer the postgres node: \
