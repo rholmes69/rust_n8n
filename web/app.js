@@ -576,6 +576,25 @@ function paramInput(node, p) {
       draw();
       return box;
     }
+    case 'agentTools': {
+      const rows = Array.isArray(cur) ? cur.map((x) => ({ ...x })) : [];
+      const others = (S.workflows || []).filter((w) => w.id !== E.wf.id);
+      const box = h('div', {});
+      const draw = () => {
+        box.replaceChildren(
+          ...rows.map((r, i) => h('div', { class: 'card tool-row' },
+            h('div', { class: 'row' },
+              h('select', { onchange: (e) => { r.workflowId = e.target.value; set(rows); } },
+                h('option', { value: '' }, '— workflow —'),
+                others.map((w) => h('option', { value: w.id, selected: w.id === r.workflowId ? 'selected' : null }, w.name))),
+              h('button', { class: 'small', onclick: () => { rows.splice(i, 1); set(rows); draw(); } }, '✕')),
+            h('input', { placeholder: 'tool name, e.g. find_ticket (default: workflow name)', value: r.name || '', oninput: (e) => { r.name = e.target.value; set(rows); } }),
+            h('input', { placeholder: 'when to use it, e.g. "Looks up a help-desk ticket by number"', value: r.description || '', oninput: (e) => { r.description = e.target.value; set(rows); } }))),
+          h('button', { class: 'small', onclick: () => { rows.push({ workflowId: '', name: '', description: '' }); set(rows); draw(); } }, '+ Add workflow tool'));
+      };
+      draw();
+      return box;
+    }
     case 'fields': {
       const rows = Array.isArray(cur) ? cur.map((x) => ({ ...x })) : [];
       const box = h('div', {});

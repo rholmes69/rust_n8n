@@ -584,6 +584,17 @@ impl Session {
                         .collect(),
                 ),
                 ("fields", _) => bail!("'{k}' must be a list of {{name, value}}"),
+                ("conditions", Value::Array(_)) => v.clone(),
+                ("conditions", _) => bail!("'{k}' must be a list of {{column, op, value}}"),
+                ("agentTools", Value::Array(a)) => Value::Array(
+                    a.iter()
+                        .map(|t| {
+                            let wf = t["workflowId"].as_str().or(t["workflow"].as_str()).unwrap_or("");
+                            Ok(json!({ "workflowId": self.resolve_workflow(wf)?, "name": t["name"].as_str().unwrap_or(""), "description": t["description"].as_str().unwrap_or("") }))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                ("agentTools", _) => bail!("'{k}' must be a list of {{workflow, name, description}}"),
                 ("boolean", Value::Bool(b)) => Value::Bool(*b),
                 ("boolean", Value::String(s)) => Value::Bool(s.eq_ignore_ascii_case("true")),
                 ("boolean", _) => bail!("'{k}' must be true or false"),
@@ -1046,6 +1057,10 @@ Rules:\n\
   matchColumns (empty = primary key) for update/upsert, returnRows, transaction all|none. sftp (operation list|download|upload|rename|\
   delete|mkdir, path, pattern like *.csv). To process new files on a schedule: schedule → sftp list → loop → sftp \
   download → … → sftp rename into a done/ folder.\n\
+- AI Agent (type aiAgent): prompt (per item), system (instructions), tools = list of {{workflow (name or id; it must \
+  start with workflowTrigger), name, description}}, sqlCredentialId (postgres, read-only SELECTs), httpGet, maxSteps, \
+  memory none|session with sessionKey; result in $json.agent.output. Use it when the task needs lookups or several \
+  steps; use the plain ai node for one-shot summarize/classify/extract.
 - AI node (type ai): operation summarize|classify (categories \"A, B, C\")|extract (fields list name→description)|prompt \
   (instructions); text param is the input; result goes to $json.ai (or outputField). It uses the same model as you.\n\
 - Templates: list_templates / apply_template give a reviewed starting point for common IT and clinical flows.\n\
@@ -1065,7 +1080,7 @@ Current workflow ({active}):\n{wf}\n{sel}",
 
 // ------------------------------------------------------------------ model calls
 
-type Call = (String, String, Value);
+pub type Call = (String, String, Value);
 
 /// A plain completion (no tools) with the configured model — used by the AI node.
 /// `json_mode` asks the model for a JSON object. Returns (text, cost in USD).
@@ -1110,7 +1125,7 @@ pub async fn complete(http: &reqwest::Client, backend: &Backend, messages: Vec<V
 }
 
 /// One model turn: the assistant message (as it goes back into the history), its tool calls and the cost.
-async fn ask(http: &reqwest::Client, backend: &Backend, messages: Vec<Value>, tools: &[Value]) -> Result<(Value, Vec<Call>, f64)> {
+pub async fn ask(http: &reqwest::Client, backend: &Backend, messages: Vec<Value>, tools: &[Value]) -> Result<(Value, Vec<Call>, f64)> {
     match backend {
         Backend::OpenAi { url, key, model } => {
             let mut body = json!({ "model": model, "messages": messages, "tools": tools, "temperature": 0.2, "usage": { "include": true } });
