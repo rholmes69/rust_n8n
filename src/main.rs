@@ -182,12 +182,39 @@ fn migrate_to_postgres(config: &Config, url: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Loads settings from a .env file: `N8R_ENV_FILE`, else `.env` in the current folder,
+/// else `.env` next to the executable. Variables already in the environment win.
+/// Returns the file used, or an error when N8R_ENV_FILE names a missing/bad file.
+fn load_env_file() -> Result<Option<PathBuf>> {
+    if let Some(p) = std::env::var_os("N8R_ENV_FILE").filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        dotenvy::from_path(&p).with_context(|| format!("loading N8R_ENV_FILE {}", p.display()))?;
+        return Ok(Some(p));
+    }
+    let mut candidates = vec![PathBuf::from(".env")];
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+        candidates.push(dir.join(".env"));
+    }
+    for p in candidates {
+        if p.is_file() {
+            dotenvy::from_path(&p).with_context(|| format!("reading {}", p.display()))?;
+            return Ok(Some(if p.is_relative() { std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p) } else { p }));
+        }
+    }
+    Ok(None)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // before logging starts, so RUST_LOG in the file applies
+    let env_file = load_env_file()?;
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,n8r=info".into()))
         .init();
 
+    if let Some(p) = &env_file {
+        tracing::info!("settings loaded from {}", p.display());
+    }
     let config = Config::from_env()?;
     std::fs::create_dir_all(&config.data_dir).with_context(|| format!("creating {}", config.data_dir.display()))?;
     let db_url = std::env::var("N8R_DATABASE_URL").ok().filter(|u| !u.trim().is_empty());

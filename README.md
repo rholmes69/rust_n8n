@@ -31,9 +31,11 @@ cron scheduler and a drag-and-drop browser editor.
 2. In PowerShell, from this folder:
 
    ```powershell
-   # one-time: create a 32-byte encryption key and keep a copy somewhere safe
-   $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
-   $env:N8R_ENCRYPTION_KEY = [Convert]::ToBase64String($b); $env:N8R_ENCRYPTION_KEY
+   # one-time: copy the settings template, then edit .env (Notepad is fine)
+   Copy-Item .env.example .env
+   # create a 32-byte encryption key, paste it after N8R_ENCRYPTION_KEY= in .env,
+   # and keep a copy somewhere safe
+   $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b)
 
    cargo build --release
    .\target\release\n8r.exe
@@ -43,7 +45,7 @@ cron scheduler and a drag-and-drop browser editor.
 
 The release binary is self-contained: copy `target\release\n8r.exe` anywhere. Data lives in
 `.\data\` (override with `N8R_DATA_DIR`). To run it as a Windows service, wrap it with
-[NSSM](https://nssm.cc/) or WinSW and set the environment variables there.
+[NSSM](https://nssm.cc/) or WinSW and put a `.env` next to `n8r.exe` (or set `N8R_ENV_FILE`).
 
 > If `N8R_ENCRYPTION_KEY` is not set, n8r generates `data\encryption.key` on first start and logs a
 > warning. That works, but the key then sits next to the database — prefer the environment variable
@@ -63,6 +65,14 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 ---
 
 ## Configuration
+
+Settings are environment variables. The easy way is a **`.env` file**: copy `.env.example` (every setting,
+with explanations) to `.env` and edit it. n8r reads, at startup, the file named in `N8R_ENV_FILE`, otherwise
+`.env` in the folder you start it from, otherwise `.env` next to `n8r.exe`; the log says which one it used.
+Variables already set in the environment (PowerShell `$env:…`, `setx`, Docker, the service wrapper) win over
+the file. `.env` is in `.gitignore` — it can contain passwords and the encryption key, so keep it out of Git
+and readable only by the account that runs n8r (on Windows: file *Properties → Security*). Docker Compose
+reads the same `.env` (`env_file:`).
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -89,6 +99,7 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_SYSLOG_ADDR` | — | Forward the audit log: `udp://host:514` or `tcp://host:601` |
 | `N8R_METRICS_TOKEN` | — | Enables `/metrics` for Prometheus (bearer token, 16+ chars) |
 | `N8R_VAR_<KEY>` | — | Sets/overrides the variable `$vars.<KEY>` |
+| `N8R_ENV_FILE` | — | Path of the settings file to load instead of `.env` (an error if it's missing) |
 | `RUST_LOG` | `info` | Log level |
 
 ---

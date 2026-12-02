@@ -1,0 +1,10 @@
+# keep secrets and build output out of the Docker build context
+.env
+.env.*
+!.env.example
+data/
+*.sqlite
+*.sqlite-*
+encryption.key
+target/
+.git/
