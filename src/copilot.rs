@@ -1057,6 +1057,10 @@ Rules:\n\
   matchColumns (empty = primary key) for update/upsert, returnRows, transaction all|none. sftp (operation list|download|upload|rename|\
   delete|mkdir, path, pattern like *.csv). To process new files on a schedule: schedule → sftp list → loop → sftp \
   download → … → sftp rename into a done/ folder.\n\
+- Files travel in items as {{fileName, mimeType, size, data(base64)}}: emailTrigger attachments.N, webhook uploads \
+  files.<field>, httpRequest downloads (responseFormat auto/file) $json.file, sftp download $json.file, localFiles \
+  (operation list|read|write|move|delete|mkdir; path inside N8R_FILE_DIRS; fileField). httpRequest bodyType file \
+  uploads a file.
 - AI Agent (type aiAgent): prompt (per item), system (instructions), tools = list of {{workflow (name or id; it must \
   start with workflowTrigger), name, description}}, sqlCredentialId (postgres, read-only SELECTs), httpGet, maxSteps, \
   memory none|session with sessionKey; result in $json.agent.output. Use it when the task needs lookups or several \

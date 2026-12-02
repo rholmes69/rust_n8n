@@ -57,8 +57,12 @@ pub fn descriptions() -> &'static Vec<Value> {
                     {"name": "credentialId", "label": "Credential (optional)", "kind": "credential", "default": ""},
                     {"name": "headers", "label": "Headers", "kind": "fields", "default": []},
                     {"name": "query", "label": "Query parameters", "kind": "fields", "default": []},
-                    {"name": "bodyType", "label": "Body type", "kind": "options", "default": "none", "options": ["none","json","form","raw"]},
+                    {"name": "bodyType", "label": "Body type", "kind": "options", "default": "none", "options": ["none","json","form","raw","file"]},
                     {"name": "body", "label": "Body", "kind": "json", "default": "", "help": "For json: a JSON document (expressions allowed). For form: JSON object of fields."},
+                    {"name": "bodyFileField", "label": "Send the file in field", "kind": "string", "default": "file", "showFor": {"bodyType": ["file"]},
+                     "help": "Uploads that file as the raw request body with its content type (e.g. attachments.0)."},
+                    {"name": "responseFormat", "label": "Response", "kind": "options", "default": "auto", "options": ["auto","json","text","file"],
+                     "help": "auto: JSON/text as data, anything else (PDF, images, Office files) as a file in $json.file."},
                     {"name": "fullResponse", "label": "Include status & headers", "kind": "boolean", "default": false},
                     {"name": "timeout", "label": "Timeout (seconds)", "kind": "number", "default": 30},
                     {"name": "continueOnFail", "label": "Continue on fail", "kind": "boolean", "default": false}
@@ -160,7 +164,9 @@ pub fn descriptions() -> &'static Vec<Value> {
                     {"name": "credentialId", "label": "IMAP credential", "kind": "credential", "credentialType": "imap", "default": ""},
                     {"name": "mailbox", "label": "Mailbox / folder", "kind": "string", "default": "INBOX"},
                     {"name": "pollSeconds", "label": "Check every (seconds)", "kind": "number", "default": 60, "help": "Minimum 30."},
-                    {"name": "markRead", "label": "Mark processed emails as read", "kind": "boolean", "default": true}
+                    {"name": "markRead", "label": "Mark processed emails as read", "kind": "boolean", "default": true},
+                    {"name": "attachmentContents", "label": "Include attachment contents", "kind": "boolean", "default": true,
+                     "help": "Each attachment becomes a file {fileName, mimeType, size, data} that Document and Local Files nodes can use (e.g. field attachments.0). Off: names and sizes only. Files over N8R_MAX_FILE_MB (25) are listed with tooLarge."}
                 ]
             }),
             json!({
@@ -275,6 +281,24 @@ pub fn descriptions() -> &'static Vec<Value> {
                      "help": "Off for INSERT/UPDATE/DELETE without RETURNING: outputs rowsAffected instead."},
                     {"name": "mode", "label": "Run", "kind": "options", "default": "each", "options": ["each","once"], "showFor": {"operation": ["select","delete","executeQuery"]},
                      "help": "each: once per incoming item. once: one run using the first item."}
+                ]
+            }),
+            json!({
+                "type": "localFiles", "displayName": "Local Files", "group": "action", "color": "#a16207",
+                "description": "Lists, reads, writes, moves or deletes files in folders on the n8r server or mapped shares that an admin allowed (N8R_FILE_DIRS).",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "list", "options": ["list","read","write","move","delete","mkdir"]},
+                    {"name": "path", "label": "Path (file or folder)", "kind": "string", "default": "", "placeholder": "D:\\n8r-files\\inbox  or  inbox\\{{ $json.fileName }}",
+                     "help": "Absolute, or relative to the first allowed folder. Must be inside N8R_FILE_DIRS."},
+                    {"name": "pattern", "label": "File name filter", "kind": "string", "default": "", "placeholder": "*.pdf", "showFor": {"operation": ["list"]}},
+                    {"name": "recursive", "label": "Include subfolders", "kind": "boolean", "default": false, "showFor": {"operation": ["list"]}},
+                    {"name": "fileField", "label": "Read into / write from field", "kind": "string", "default": "file", "showFor": {"operation": ["read","write"]},
+                     "help": "read puts the file here; write takes it from here (a file object, e.g. from an email attachment: attachments.0)."},
+                    {"name": "source", "label": "Write", "kind": "options", "default": "file", "options": ["file","text"], "showFor": {"operation": ["write"]}},
+                    {"name": "content", "label": "Text to write", "kind": "text", "default": "", "showFor": {"operation": ["write"], "source": ["text"]}},
+                    {"name": "overwrite", "label": "Overwrite existing files", "kind": "boolean", "default": false, "showFor": {"operation": ["write","move"]}},
+                    {"name": "newPath", "label": "Move to", "kind": "string", "default": "", "placeholder": "done\\{{ $json.name }}", "showFor": {"operation": ["move"]}}
                 ]
             }),
             json!({
@@ -582,7 +606,7 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
             if ctype != "imap" {
                 bail!("choose an IMAP credential");
             }
-            let opt = crate::messaging::ImapOptions { mailbox: expr::value_to_string(&ctx.raw("mailbox")), mark_read: false, after_uid: None, max: 5 };
+            let opt = crate::messaging::ImapOptions { mailbox: expr::value_to_string(&ctx.raw("mailbox")), mark_read: false, after_uid: None, max: 5, attachment_contents: ctx.param_bool("attachmentContents") };
             let (items, _, _) = crate::messaging::fetch_new_mail(ctx.state, &cred, &opt, ctx.workflow.settings.contains_phi).await?;
             Ok(vec![items])
         }
@@ -601,6 +625,7 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
         "sql" => exec_sql(ctx, input).await.map(|i| vec![i]),
         "postgres" => exec_postgres(ctx, input).await.map(|i| vec![i]),
         "sftp" => exec_sftp(ctx, input).await.map(|i| vec![i]),
+        "localFiles" => exec_local_files(ctx, input).await.map(|i| vec![i]),
         "teams" => exec_teams(ctx, input).await.map(|i| vec![i]),
         "slack" => exec_slack(ctx, input).await.map(|i| vec![i]),
         "fhir" => exec_fhir(ctx, input).await.map(|i| vec![i]),
@@ -989,6 +1014,101 @@ async fn exec_postgres(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
     pg::run(ctx.state, &cred, ctx.workflow.settings.contains_phi, req).await
 }
 
+async fn exec_local_files(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    use crate::files;
+    let roots = files::allowed_roots();
+    let op = expr::value_to_string(&ctx.raw("operation"));
+    let overwrite = ctx.param_bool("overwrite");
+    let mut out = vec![];
+    for (i, item) in each_item(input).into_iter().enumerate() {
+        let path = files::resolve(&ctx.param_str("path", &item, i)?, &roots)?;
+        let shown = files::display(&path);
+        match op.as_str() {
+            "list" => {
+                let pattern = ctx.param_str("pattern", &item, i)?;
+                let recursive = ctx.param_bool("recursive");
+                let mut stack = vec![path.clone()];
+                let mut found = 0usize;
+                while let Some(dir) = stack.pop() {
+                    let mut rd = tokio::fs::read_dir(&dir).await.with_context(|| format!("listing {}", files::display(&dir)))?;
+                    while let Some(e) = rd.next_entry().await? {
+                        let md = e.metadata().await?;
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if md.is_dir() {
+                            if recursive {
+                                stack.push(e.path());
+                            }
+                            continue;
+                        }
+                        if !files::glob_match(&pattern, &name) {
+                            continue;
+                        }
+                        let modified = md.modified().ok().map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+                        out.push(json!({ "path": files::display(&e.path()), "name": name, "size": md.len(), "modified": modified }));
+                        found += 1;
+                        if found >= 5000 {
+                            bail!("more than 5000 files — narrow the folder or filter");
+                        }
+                    }
+                }
+            }
+            "read" => {
+                let md = tokio::fs::metadata(&path).await.with_context(|| format!("{shown} doesn't exist"))?;
+                if md.len() as usize > files::max_bytes() {
+                    bail!("{shown} is larger than {} MB", files::max_bytes() / 1024 / 1024);
+                }
+                let bytes = tokio::fs::read(&path).await.with_context(|| format!("reading {shown}"))?;
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let mut it = if item.is_object() { item.clone() } else { json!({}) };
+                set_path(&mut it, &ctx.param_str("fileField", &item, i)?, files::file_value(&name, None, &bytes));
+                it["path"] = json!(shown);
+                out.push(it);
+            }
+            "write" => {
+                let bytes = if expr::value_to_string(&ctx.raw("source")) == "text" {
+                    ctx.param_str("content", &item, i)?.into_bytes()
+                } else {
+                    files::from_item(&item, &ctx.param_str("fileField", &item, i)?)?.bytes
+                };
+                if path.is_dir() {
+                    bail!("{shown} is a folder — give a file name");
+                }
+                if path.exists() && !overwrite {
+                    bail!("{shown} already exists (turn on Overwrite to replace it)");
+                }
+                tokio::fs::write(&path, &bytes).await.with_context(|| format!("writing {shown}"))?;
+                out.push(json!({ "path": shown, "size": bytes.len(), "written": true }));
+            }
+            "move" => {
+                let to = files::resolve(&ctx.param_str("newPath", &item, i)?, &roots)?;
+                let to = if to.is_dir() { to.join(path.file_name().ok_or_else(|| anyhow!("bad path"))?) } else { to };
+                if to.exists() && !overwrite {
+                    bail!("{} already exists", files::display(&to));
+                }
+                if tokio::fs::rename(&path, &to).await.is_err() {
+                    // across drives: copy, then remove
+                    tokio::fs::copy(&path, &to).await.with_context(|| format!("moving {shown}"))?;
+                    tokio::fs::remove_file(&path).await?;
+                }
+                out.push(json!({ "path": shown, "newPath": files::display(&to), "moved": true }));
+            }
+            "delete" => {
+                if path.is_dir() {
+                    bail!("{shown} is a folder — only files are deleted");
+                }
+                tokio::fs::remove_file(&path).await.with_context(|| format!("deleting {shown}"))?;
+                out.push(json!({ "path": shown, "deleted": true }));
+            }
+            "mkdir" => {
+                tokio::fs::create_dir_all(&path).await.with_context(|| format!("creating {shown}"))?;
+                out.push(json!({ "path": shown, "created": true }));
+            }
+            other => bail!("unknown operation '{other}'"),
+        }
+    }
+    Ok(out)
+}
+
 async fn exec_sftp(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
     let (_, cred) = credential_of(ctx, &["sftp"])?;
     let op = expr::value_to_string(&ctx.raw("operation"));
@@ -1353,10 +1473,16 @@ async fn http_one(ctx: &NodeCtx<'_>, item: &Value, idx: usize, cred: Option<&(St
         "raw" => {
             req = req.body(ctx.param_str("body", item, idx)?);
         }
+        "file" => {
+            let f = crate::files::from_item(item, &ctx.param_str("bodyFileField", item, idx)?)?;
+            req = req.header(reqwest::header::CONTENT_TYPE, f.mime).body(f.bytes);
+        }
         _ => {}
     }
 
-    let resp = crate::outbound::send(ctx.state, req.build()?, ctx.workflow.settings.contains_phi).await?;
+    let built = req.build()?;
+    let url_name = built.url().path_segments().and_then(|mut s| s.next_back().map(String::from)).filter(|s| !s.is_empty()).unwrap_or_else(|| "download".into());
+    let resp = crate::outbound::send(ctx.state, built, ctx.workflow.settings.contains_phi).await?;
     let status = resp.status();
     let headers: Map<String, Value> = resp
         .headers()
@@ -1364,8 +1490,25 @@ async fn http_one(ctx: &NodeCtx<'_>, item: &Value, idx: usize, cred: Option<&(St
         .map(|(k, v)| (k.to_string(), Value::String(v.to_str().unwrap_or("").to_string())))
         .collect();
     let bytes = resp.bytes().await?;
+    let ctype = headers.get("content-type").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let format = expr::value_to_string(&ctx.raw("responseFormat"));
+    let textual = ctype.is_empty() || ctype.starts_with("text/") || ctype.contains("json") || ctype.contains("xml") || ctype.contains("javascript") || ctype.contains("x-www-form-urlencoded");
+    let as_file = status.is_success() && (format == "file" || (matches!(format.as_str(), "" | "auto") && (!textual || std::str::from_utf8(&bytes).is_err())));
+    if as_file {
+        if bytes.len() > crate::files::max_bytes() {
+            bail!("the downloaded file is larger than {} MB (N8R_MAX_FILE_MB)", crate::files::max_bytes() / 1024 / 1024);
+        }
+        let name = headers
+            .get("content-disposition")
+            .and_then(|v| v.as_str())
+            .and_then(|cd| cd.split(';').map(str::trim).find_map(|p| p.strip_prefix("filename=").map(|f| f.trim_matches('"').to_string())))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| url_decode_simple(&url_name));
+        let file = crate::files::file_value(&name, Some(&ctype), &bytes);
+        return Ok(vec![if full { json!({ "statusCode": status.as_u16(), "headers": headers, "file": file }) } else { json!({ "file": file }) }]);
+    }
     let text = String::from_utf8_lossy(&bytes).to_string();
-    let body: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    let body: Value = if format == "text" { Value::String(text) } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
     if !status.is_success() {
         bail!("HTTP {} — {}", status.as_u16(), truncate(&expr::value_to_string(&body), 500));
     }
@@ -1376,6 +1519,24 @@ async fn http_one(ctx: &NodeCtx<'_>, item: &Value, idx: usize, cred: Option<&(St
         Value::String(s) => vec![json!({ "data": s })],
         other => to_items(other),
     })
+}
+
+fn url_decode_simple(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn truncate(s: &str, n: usize) -> String {

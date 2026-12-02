@@ -187,7 +187,8 @@ pub fn router(state: S) -> Router {
 
     Router::new()
         .nest("/api", api)
-        .route("/webhook/{*path}", any(webhook))
+        // uploads may carry files up to N8R_MAX_FILE_MB (base64 adds a third in transit for JSON bodies)
+        .route("/webhook/{*path}", any(webhook).layer(DefaultBodyLimit::max(crate::files::max_bytes() * 4 / 3 + 1024 * 1024)))
         .route("/metrics", get(metrics))
         .route("/", get(|| async { static_file("index.html") }))
         .route("/app.js", get(|| async { static_file("app.js") }))
@@ -1532,6 +1533,64 @@ async fn copilot_chat(State(st): State<S>, auth: AuthUser, Json(req): Json<copil
 
 const STRIP_HEADERS: &[&str] = &["authorization", "cookie", "proxy-authorization"];
 
+/// Webhook body → (body, files). JSON is parsed; HTML-form posts become an object;
+/// multipart uploads give text fields in `body` and files in `files.<field name>`
+/// (a list when one field has several files).
+async fn parse_webhook_body(ctype: &str, body: axum::body::Bytes) -> anyhow::Result<(Value, Map<String, Value>)> {
+    let mut files = Map::new();
+    let lower = ctype.to_ascii_lowercase();
+    if lower.starts_with("multipart/form-data") {
+        let boundary = multer::parse_boundary(ctype).map_err(|e| anyhow::anyhow!("bad multipart upload: {e}"))?;
+        let stream = futures::stream::once(async move { Ok::<_, std::convert::Infallible>(body) });
+        let mut mp = multer::Multipart::new(stream, boundary);
+        let mut fields = Map::new();
+        while let Some(field) = mp.next_field().await.map_err(|e| anyhow::anyhow!("bad multipart upload: {e}"))? {
+            let name = field.name().unwrap_or("file").to_string();
+            match field.file_name().map(String::from) {
+                Some(fname) => {
+                    let mime = field.content_type().map(|m| m.to_string());
+                    let bytes = field.bytes().await.map_err(|e| anyhow::anyhow!("bad multipart upload: {e}"))?;
+                    if bytes.len() > crate::files::max_bytes() {
+                        anyhow::bail!("{fname} is larger than {} MB", crate::files::max_bytes() / 1024 / 1024);
+                    }
+                    let f = crate::files::file_value(&fname, mime.as_deref(), &bytes);
+                    match files.get_mut(&name) {
+                        Some(Value::Array(a)) => a.push(f),
+                        Some(prev) => *prev = Value::Array(vec![prev.clone(), f]),
+                        None => {
+                            files.insert(name, f);
+                        }
+                    }
+                }
+                None => {
+                    let text = field.text().await.unwrap_or_default();
+                    fields.insert(name, Value::String(text));
+                }
+            }
+        }
+        return Ok((Value::Object(fields), files));
+    }
+    let text = String::from_utf8_lossy(&body).to_string();
+    if lower.starts_with("application/x-www-form-urlencoded") {
+        let m: Map<String, Value> = text
+            .split('&')
+            .filter(|kv| !kv.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                (url_decode(&k.replace('+', " ")), Value::String(url_decode(&v.replace('+', " "))))
+            })
+            .collect();
+        return Ok((Value::Object(m), files));
+    }
+    let known_text = lower.is_empty() || lower.starts_with("text/") || lower.contains("json") || lower.contains("xml") || lower.contains("hl7");
+    if !known_text && !body.is_empty() && std::str::from_utf8(&body).is_err() {
+        // a raw binary upload (e.g. Content-Type: application/pdf)
+        files.insert("file".into(), crate::files::file_value("upload", Some(ctype), &body));
+        return Ok((Value::Null, files));
+    }
+    Ok((if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) }, files))
+}
+
 async fn webhook(
     State(st): State<S>,
     ClientIp(ip): ClientIp,
@@ -1592,9 +1651,15 @@ async fn webhook(
             Some((url_decode(k), url_decode(v)))
         }).collect())
         .unwrap_or_default();
-    let text = String::from_utf8_lossy(&body).to_string();
-    let body_json: Value = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
-    let item = json!({ "headers": hdrs, "query": query, "body": body_json, "method": method.as_str(), "path": path });
+    let ctype = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let (body_json, files) = match parse_webhook_body(&ctype, body).await {
+        Ok(x) => x,
+        Err(e) => return ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    };
+    let mut item = json!({ "headers": hdrs, "query": query, "body": body_json, "method": method.as_str(), "path": path });
+    if !files.is_empty() {
+        item["files"] = Value::Object(files);
+    }
 
     let actor = format!("webhook ({})", ip.unwrap_or_default());
     let respond = node.parameters.get("responseMode").and_then(|v| v.as_str()).unwrap_or("lastNode");

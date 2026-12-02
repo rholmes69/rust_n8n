@@ -545,7 +545,8 @@ impl Sftp {
             (true, Ok(t)) => (t, "text"),
             _ => (base64::engine::general_purpose::STANDARD.encode(&data), "base64"),
         };
-        Ok(json!({ "path": path, "size": data.len(), "encoding": encoding, "content": content }))
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Ok(json!({ "path": path, "size": data.len(), "encoding": encoding, "content": content, "file": crate::files::file_value(name, None, &data) }))
     }
 
     pub async fn upload(&self, path: &str, content: &str, base64_in: bool) -> Result<Value> {
