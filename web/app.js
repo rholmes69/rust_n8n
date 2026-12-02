@@ -154,18 +154,11 @@ async function workflowsPage() {
     if (!confirm(`Delete workflow "${w.name}"?`)) return;
     await api('DELETE', '/workflows/' + w.id); route();
   };
-  const fileIn = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    try {
-      const j = JSON.parse(await f.text());
-      const wf = await api('POST', '/workflows', { name: j.name || f.name, nodes: j.nodes || [], connections: j.connections || [] });
-      toast('Imported'); location.hash = '#/workflow/' + wf.id;
-    } catch (ex) { toast('Import failed: ' + ex.message, true); }
-  } });
+  const fileIn = h('span', {});
   shell('workflows', h('div', { class: 'page' },
     h('h1', {}, 'Workflows', h('span', { class: 'spacer' }), fileIn,
       h('button', { onclick: templateGallery }, '🧩 From template'),
-      h('button', { onclick: () => fileIn.click() }, 'Import JSON'),
+      h('button', { onclick: importDialog }, '⬆ Import (n8r / n8n)'),
       h('button', { class: 'primary', onclick: create }, '+ New workflow')),
     list.length === 0 ? h('div', { class: 'card empty' }, 'No workflows yet. Create one to get started.') :
       h('table', {},
@@ -181,6 +174,39 @@ async function workflowsPage() {
             h('td', {}, h('span', { class: 'help' }, w.myRole), ' ',
               w.myRole === 'owner' ? h('button', { class: 'small danger', onclick: (e) => { e.stopPropagation(); del(w); } }, 'Delete') : null));
         }))));
+}
+
+// ------------------------------------------------------------------ import (n8r and n8n workflows)
+function importDialog() {
+  const close = () => overlay.remove();
+  const paste = h('textarea', { rows: 8, spellcheck: 'false', placeholder: 'Or paste JSON here — a downloaded workflow, an `n8n export:workflow` file, or nodes copied in the n8n editor (Ctrl+C)' });
+  const result = h('div', {});
+  const run = async (text, label) => {
+    let j;
+    try { j = JSON.parse(text); } catch (e) { toast(`${label} isn't valid JSON`, true); return; }
+    result.replaceChildren(h('div', { class: 'help' }, 'Importing…'));
+    try {
+      const r = await api('POST', '/workflows/import', j);
+      result.replaceChildren(...r.imported.map((w) => h('div', { class: 'card import-result' },
+        h('div', { class: 'row' }, h('b', {}, w.name), h('span', { class: 'badge', style: { marginLeft: '6px' } }, w.source === 'n8n' ? 'from n8n' : 'n8r'),
+          w.unsupported.length ? h('span', { class: 'badge err', style: { marginLeft: '6px' } }, `${w.unsupported.length} to replace`) : h('span', { class: 'badge on', style: { marginLeft: '6px' } }, 'all nodes converted'),
+          h('span', { class: 'spacer' }), h('button', { class: 'small primary', onclick: () => { close(); location.hash = '#/workflow/' + w.id; } }, 'Open')),
+        w.unsupported.length ? h('div', {}, h('div', { class: 'help', style: { marginTop: '6px' } }, 'Placeholders (they stop the workflow until replaced):'),
+          h('ul', { class: 'import-list' }, w.unsupported.map((u) => h('li', {}, u)))) : null,
+        w.warnings.length ? h('details', { open: w.warnings.length <= 6 ? 'open' : null }, h('summary', { class: 'help' }, `${w.warnings.length} thing(s) to check`),
+          h('ul', { class: 'import-list' }, w.warnings.map((u) => h('li', {}, u)))) : null)));
+      toast(`Imported ${r.imported.length} workflow(s)`);
+    } catch (e) { result.replaceChildren(h('div', { class: 'notice' }, e.message)); }
+  };
+  const file = h('input', { type: 'file', accept: '.json,application/json', onchange: async (e) => { const f = e.target.files[0]; if (f) run(await f.text(), f.name); } });
+  const overlay = h('div', { class: 'modal-bg', onclick: (e) => { if (e.target === overlay) close(); } },
+    h('div', { class: 'modal' },
+      h('h2', { style: { marginTop: 0 } }, '⬆ Import workflows', h('span', { class: 'spacer' }), h('button', { class: 'small', onclick: close }, '✕')),
+      h('div', { class: 'help', style: { marginBottom: '10px' } }, 'n8r exports, and n8n workflows: common n8n nodes are converted with their settings; anything without an n8r equivalent becomes a marked placeholder. Imported workflows start inactive. Credentials are matched by name — n8n exports never contain secrets.'),
+      file, paste,
+      h('div', { class: 'row', style: { marginTop: '8px' } }, h('button', { class: 'primary', onclick: () => run(paste.value, 'The pasted text') }, 'Import pasted JSON')),
+      result));
+  document.body.append(overlay);
 }
 
 async function templateGallery() {
@@ -396,7 +422,8 @@ function renderCanvas() {
       h('div', { class: 'sub' }, d.displayName + (node.disabled ? ' (disabled)' : '')),
       run ? h('div', { class: 'count' }, run.error ? '✕ error' : '✓ ' + run.outputs.map((o) => o.length).join(' / ') + ' items') : null,
       E.pins[node.id] ? h('div', { class: 'pin-badge', title: 'Output pinned for test runs' }, '📌') : null,
-      node.settings && node.settings.retryOnFail ? h('div', { class: 'retry-badge', title: 'Retries on failure' }, '↻') : null);
+      node.settings && node.settings.retryOnFail ? h('div', { class: 'retry-badge', title: 'Retries on failure' }, '↻') : null,
+      node.settings && (node.settings.notes || '').startsWith('⚠') ? h('div', { class: 'warn-badge', title: node.settings.notes }, '⚠ replace') : null);
     for (let i = 0; i < d.inputs; i++) {
       el.append(h('div', { class: 'port in', 'data-node': node.id, 'data-idx': i, style: { top: portY(i, d.inputs, H) - 7 + 'px' }, title: d.inputs > 1 ? `Input ${i + 1}` : 'Input' }));
     }

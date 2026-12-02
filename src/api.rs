@@ -152,6 +152,7 @@ pub fn router(state: S) -> Router {
         .route("/node-types", get(node_types))
         .route("/credential-types", get(credential_types))
         .route("/workflows", get(list_workflows).post(create_workflow))
+        .route("/workflows/import", post(import_workflows).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/workflows/{id}", get(get_workflow).put(update_workflow).delete(delete_workflow))
         .route("/workflows/{id}/activate", post(activate_workflow))
         .route("/workflows/{id}/run", post(run_workflow))
@@ -1015,6 +1016,95 @@ async fn create_workflow(State(st): State<S>, auth: AuthUser, Json(mut wf): Json
     st.db.add_version(&wf, &auth.user.email, "created")?;
     st.audit(&auth.user.email, "workflow.create", &wf.id, &wf.name, auth.ip.as_deref());
     Ok(Json(wf))
+}
+
+/// Imports workflows: n8r's own export, or n8n exports (one workflow, an array,
+/// `{data: [...]}` from n8n's API, or nodes copied from the n8n editor). n8n
+/// workflows are translated; the response lists what needs attention.
+async fn import_workflows(State(st): State<S>, auth: AuthUser, Json(body): Json<Value>) -> R<Json<Value>> {
+    let mut results = vec![];
+    if !crate::n8n::looks_like_n8n(&body) {
+        let list = crate::n8n::workflows_in(&body);
+        for w in list {
+            let mut wf: Workflow = serde_json::from_value(w).map_err(|e| bad(format!("not an n8r or n8n workflow: {e}")))?;
+            if auth.user.role != "admin" {
+                wf.settings.verified_no_phi = false;
+            }
+            wf.id = String::new();
+            wf.active = false;
+            wf.created_at = String::new();
+            wf.validate().map_err(bad)?;
+            check_new_credentials(&st, &auth, &wf, None)?;
+            st.db.save_workflow(&mut wf)?;
+            st.db.set_shares("workflow_shares", "workflow_id", &wf.id, &[(auth.user.id.clone(), "owner".into())])?;
+            st.db.add_version(&wf, &auth.user.email, "imported")?;
+            st.audit(&auth.user.email, "workflow.import", &wf.id, &wf.name, auth.ip.as_deref());
+            results.push(json!({ "id": wf.id, "name": wf.name, "source": "n8r", "warnings": [], "unsupported": [] }));
+        }
+        return Ok(Json(json!({ "imported": results })));
+    }
+    // credentials this user may use, for matching by name
+    let creds: Vec<crate::n8n::CredRef> = st
+        .db
+        .list_credentials()?
+        .into_iter()
+        .filter(|c| cred_role(&st, &auth, c["id"].as_str().unwrap_or("")).ok().flatten().is_some())
+        .map(|c| crate::n8n::CredRef { id: c["id"].as_str().unwrap_or("").into(), name: c["name"].as_str().unwrap_or("").into(), ctype: c["type"].as_str().unwrap_or("").into() })
+        .collect();
+    let sources = crate::n8n::workflows_in(&body);
+    if sources.len() > 200 {
+        return Err(bad("more than 200 workflows in one import"));
+    }
+    let mut converted = vec![];
+    for (i, w) in sources.iter().enumerate() {
+        let mut c = crate::n8n::convert(w, &creds).map_err(|e| bad(format!("workflow {}: {e:#}", i + 1)))?;
+        if w["name"].as_str().is_none_or(|n| n.trim().is_empty()) && sources.len() == 1 {
+            c.workflow.name = "Pasted from n8n".into();
+        }
+        c.workflow.validate().map_err(|e| bad(format!("'{}': {e}", c.workflow.name)))?;
+        converted.push(c);
+    }
+    // create first, then link Execute Workflow / tool / error-workflow references
+    let mut id_map = std::collections::HashMap::new();
+    for c in converted.iter_mut() {
+        let refs_later = c.workflow.clone();
+        c.workflow.settings.error_workflow = String::new();
+        for n in c.workflow.nodes.iter_mut() {
+            if n.parameters.get("workflowId").and_then(|v| v.as_str()).is_some_and(|r| r.starts_with("n8n:")) {
+                n.parameters.insert("workflowId".into(), json!(""));
+            }
+        }
+        st.db.save_workflow(&mut c.workflow)?;
+        let new_id = c.workflow.id.clone();
+        c.workflow = Workflow { id: new_id.clone(), created_at: c.workflow.created_at.clone(), updated_at: c.workflow.updated_at.clone(), ..refs_later };
+        st.db.set_shares("workflow_shares", "workflow_id", &new_id, &[(auth.user.id.clone(), "owner".into())])?;
+        if let Some(old) = &c.n8n_id {
+            id_map.insert(old.clone(), new_id);
+        }
+    }
+    let existing: Vec<(String, String)> = st
+        .db
+        .list_workflows()?
+        .into_iter()
+        .filter(|w| need_wf(&st, &auth, &w.id, "viewer").is_ok())
+        .map(|w| (w.id, w.name))
+        .collect();
+    for c in converted.iter_mut() {
+        let more = crate::n8n::link_workflows(&mut c.workflow, &id_map, &existing);
+        c.warnings.extend(more);
+        // a linked error workflow must start with an Error Trigger
+        if validate_settings(&st, &c.workflow).is_err() {
+            c.warnings.push("the error workflow couldn't be linked (it needs an Error Trigger) — choose one in the workflow panel".into());
+            c.workflow.settings.error_workflow = String::new();
+        }
+        check_new_credentials(&st, &auth, &c.workflow, None)?;
+        st.db.save_workflow(&mut c.workflow)?;
+        st.db.add_version(&c.workflow, &auth.user.email, "imported from n8n")?;
+        st.audit(&auth.user.email, "workflow.import", &c.workflow.id, &format!("{} (from n8n, {} placeholder node(s))", c.workflow.name, c.unsupported.len()), auth.ip.as_deref());
+        results.push(json!({ "id": c.workflow.id, "name": c.workflow.name, "source": "n8n", "nodes": c.workflow.nodes.len(),
+                             "warnings": c.warnings, "unsupported": c.unsupported }));
+    }
+    Ok(Json(json!({ "imported": results })))
 }
 
 async fn update_workflow(State(st): State<S>, auth: AuthUser, Path(id): Path<String>, Json(mut wf): Json<Workflow>) -> R<Json<Workflow>> {

@@ -125,7 +125,7 @@ reads the same `.env` (`env_file:`).
 |---|---|
 | Manual Trigger | Emits the JSON in *Test data* (object or array). |
 | Webhook | `METHOD /webhook/<path>`. Item = `{headers, query, body, method, path}` (auth/cookie headers stripped). **Header Auth is the default** — pick a *Header Auth* credential; requests without the matching header get 401. *Respond*: `lastNode` returns the last node's output as JSON, `onReceived` returns 200 immediately. |
-| Schedule Trigger | 6-field cron (`sec min hour dom month dow`), 5-field also accepted. E.g. `0 0 7 * * Mon-Fri`. |
+| Schedule Trigger | 6-field cron (`sec min hour dom month dow`), 5-field also accepted. E.g. `0 0 7 * * Mon-Fri`. Day-of-week numbers follow standard cron (0 or 7 = Sunday, 1 = Monday), as in n8n. |
 | HTTP Request | Per item. Method, URL, headers, query, body (`json`/`form`/`raw`), optional credential (Header, Basic, Bearer), timeout, *Include status & headers*, *Continue on fail*. JSON arrays in responses are split into items. |
 | Edit Fields (Set) | Add/overwrite fields; dotted names (`patient.mrn`) create nested objects; *Keep only set fields*. |
 | If | `equals, notEquals, contains, notContains, startsWith, endsWith, gt, gte, lt, lte, isEmpty, isNotEmpty, regex, isTrue, isFalse`. Outputs **true** / **false**. |
@@ -159,6 +159,31 @@ reads the same `.env` (`env_file:`).
 | No Operation | Pass-through. |
 
 Any node can be **disabled** (it passes its input through).
+
+### Importing from n8n
+
+**Workflows → ⬆ Import** takes n8r exports and **n8n** workflows: a downloaded workflow, the file from
+`n8n export:workflow --all`, the `{data: […]}` your n8n API returns, or nodes copied in the n8n editor (Ctrl+C,
+then paste). Several workflows can come in one file; *Execute Workflow* calls, agent tools and error workflows
+between them are re-linked (otherwise matched by workflow name).
+
+* **Converted with their settings:** Manual/Schedule/Cron/Webhook/Email (IMAP)/Postgres/Error/sub-workflow
+  triggers, HTTP Request (v1–v4: headers, query, JSON/form/raw/file bodies, timeouts, file responses), Edit
+  Fields (Set) v1–v3, If and Filter (several simple conditions are combined into one expression), Switch (rules
+  comparing one value), Merge (append / by position), Wait (interval / until), Loop Over Items, Execute
+  Workflow, No-op, Send Email, Slack, Microsoft Teams, PostgreSQL (select/insert/update/upsert/delete/query
+  with `$1` replacements), MySQL / SQL Server queries, SFTP, Read/Write Files, Extract from File, Convert to
+  File, OpenAI, and LangChain AI Agent (with its Ollama/OpenAI/OpenRouter model, window memory, workflow /
+  HTTP / Postgres tools folded in), Basic LLM Chain, Summarization, Text Classifier and Information Extractor.
+  Retry and continue-on-error settings and node notes come along.
+* **Expressions:** the `=` marker is dropped; `$('Node').item.json` / `.first().json` and `$input.item.json`
+  become `$node["Node"].json` and `$json`. Expressions that use JavaScript are listed for a look.
+* **Credentials:** n8n exports contain no secrets. Nodes are linked to an n8r credential with the same name and
+  type when you have one; otherwise the report tells you which to create.
+* **Everything else** — Code nodes (JavaScript/Python), Google Sheets and the hundreds of other SaaS nodes —
+  becomes a **placeholder** Code node that keeps the original settings as comments and *stops the workflow*
+  until you replace it, so nothing silently behaves differently. Sticky notes and pinned data are skipped.
+* Imported workflows are always **inactive**. The import report lists every placeholder and everything to check.
 
 ### Files
 
