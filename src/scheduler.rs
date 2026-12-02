@@ -186,6 +186,7 @@ async fn poll_mail(st: &AppState, wf_id: &str, node_id: &str, key: &str, cred_id
         mark_read,
         after_uid: saved["uid"].as_u64().map(|u| u as u32),
         max: 25,
+        attachment_contents: wf.node(node_id).map(|n| n.parameters.get("attachmentContents") != Some(&serde_json::Value::Bool(false))).unwrap_or(true),
     };
     let (items, max_uid, validity) = crate::messaging::fetch_new_mail(st, &cred, &opt, wf.settings.contains_phi).await?;
     // UIDVALIDITY changed: the mailbox was rebuilt and old UIDs mean nothing.

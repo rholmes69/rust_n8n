@@ -11,6 +11,7 @@ mod data;
 mod directory;
 mod engine;
 mod expr;
+mod files;
 mod jobs;
 mod healthcare;
 mod messaging;

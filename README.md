@@ -99,6 +99,8 @@ reads the same `.env` (`env_file:`).
 | `N8R_SYSLOG_ADDR` | — | Forward the audit log: `udp://host:514` or `tcp://host:601` |
 | `N8R_METRICS_TOKEN` | — | Enables `/metrics` for Prometheus (bearer token, 16+ chars) |
 | `N8R_VAR_<KEY>` | — | Sets/overrides the variable `$vars.<KEY>` |
+| `N8R_FILE_DIRS` | — | Folders the Local Files node may use (`;`-separated; mapped drives and UNC shares work) |
+| `N8R_MAX_FILE_MB` | `25` | Largest file handled (uploads, downloads, attachments, documents) |
 | `N8R_ENV_FILE` | — | Path of the settings file to load instead of `.env` (an error if it's missing) |
 | `RUST_LOG` | `info` | Log level |
 
@@ -137,6 +139,7 @@ reads the same `.env` (`env_file:`).
 | Slack | Posts a message through an incoming webhook (`slackWebhook`) or a bot token + channel (`slackBot`). |
 | PostgreSQL | Rows without writing SQL (`postgres` credential): **Select** (conditions with = ≠ < > LIKE ILIKE IN / IS NULL, sort, limit), **Insert** (optionally skip existing rows), **Update** and **Upsert** (match on chosen columns, or the primary key), **Delete** (refuses to delete every row unless you allow it), or **Execute query** with `$1` parameters. Values come from the incoming item's matching fields (*auto*) or a column list you fill in (*manual*). Table and column pickers are loaded from the database; names are checked against the catalog and quoted, values are always bind parameters. By default all items are written in **one transaction** — if one fails, nothing is written. |
 | SQL Database | PostgreSQL, MySQL/MariaDB or Microsoft SQL Server (`postgres` / `mysql` / `mssql` credential). *select* returns rows as items (numbers, dates, JSON, decimals mapped sensibly); *execute* returns `rowsAffected` (and `lastInsertId` on MySQL). Values go in **Parameters** — `$1` (PostgreSQL), `?` (MySQL), `@P1` (SQL Server); the SQL text is never built from expressions, so item data can't inject SQL. SQL Server supports SQL logins, and Windows authentication (`DOMAIN\user`, or blank for the service account) when n8r runs on Windows. TLS on by default. |
+| Local Files | List (`*.pdf` filter, optional subfolders), read, write (a file from the item, or text), move (e.g. into `done\`), delete, create folders — only inside folders an admin allows with `N8R_FILE_DIRS` (`D:\n8r-files;\\fileserver\scans`); `..` and links can't escape them. Won't overwrite unless told to. |
 | SFTP | list (with `*.csv`-style filter), download (text or base64), upload, rename/move, delete, mkdir (`sftp` credential: password or private key). The server's **host key fingerprint must be pinned** in the credential — the first connection without one fails and shows the fingerprint to verify. Files up to 25 MB. Typical pickup flow: Schedule → SFTP list → Loop Over Items → SFTP download → … → SFTP rename into `done/`. |
 | FHIR | FHIR R4 read / search (follows `next` pages, one item per resource) / create / update / delete (`fhir` credential). Auth: none, bearer, basic, OAuth2 client credentials, or **SMART Backend Services** (JWT client assertion signed RS384 with your private key — what Epic and Oracle Health use for system integrations). Tokens are cached until they expire; OperationOutcome errors are shown readably; links outside the base URL are never followed. |
 | HL7 v2 | **parse** (→ `messageType`, `triggerEvent`, `controlId`, `patient {id, name, dob, sex}`, `values {"PID.5.1": …}`, `segments`), **build** from JSON segments (escaping handled), **ack** (AA/AE/AR), **send** over MLLP and wait for the ACK. |
@@ -152,6 +155,21 @@ reads the same `.env` (`env_file:`).
 | No Operation | Pass-through. |
 
 Any node can be **disabled** (it passes its input through).
+
+### Files
+
+A file travels inside an item as `{fileName, mimeType, size, data}` (base64), so it's encrypted at rest with the
+execution like any other data. Where files come from:
+
+* **Email Trigger** — *Include attachment contents* (on by default): `attachments[0]`, `attachments[1]`, …
+* **Webhook** — multipart uploads (`<form enctype="multipart/form-data">`) give text fields in `body` and files in
+  `files.<field name>`; a raw upload (e.g. `Content-Type: application/pdf`) arrives as `files.file`; HTML form posts
+  become an object in `body`. Webhook bodies may be up to `N8R_MAX_FILE_MB`.
+* **HTTP Request** — *Response: auto* returns PDFs, images and Office files as `$json.file` (name from
+  `Content-Disposition` or the URL); *Body type: file* uploads a file.
+* **SFTP** download and **Local Files** read.
+
+Point another node at a file with its field name, e.g. `attachments.0` or `files.doc`.
 
 ### Reliability: retries, error handling, pinned data, variables
 

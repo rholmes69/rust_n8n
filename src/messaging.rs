@@ -177,6 +177,8 @@ pub struct ImapOptions {
     /// Process only messages with a UID above this (None = start with unread mail).
     pub after_uid: Option<u32>,
     pub max: usize,
+    /// Include attachment contents as file objects (otherwise names and sizes only).
+    pub attachment_contents: bool,
 }
 
 /// Fetches new messages. Returns (items, highest UID seen, UIDVALIDITY).
@@ -224,7 +226,7 @@ pub async fn fetch_new_mail(state: &AppState, cred: &Value, opt: &ImapOptions, p
                 let f = f.map_err(|e| anyhow!("IMAP fetch: {e}"))?;
                 let uid = f.uid.unwrap_or(0);
                 if let Some(raw) = f.body() {
-                    items.push(parse_message(raw, uid));
+                    items.push(parse_message(raw, uid, opt.attachment_contents));
                 }
                 max_uid = Some(max_uid.map_or(uid, |m| m.max(uid)));
             }
@@ -242,7 +244,7 @@ pub async fn fetch_new_mail(state: &AppState, cred: &Value, opt: &ImapOptions, p
     Ok((items, max_uid, mb.uid_validity))
 }
 
-pub fn parse_message(raw: &[u8], uid: u32) -> Value {
+pub fn parse_message(raw: &[u8], uid: u32, attachment_contents: bool) -> Value {
     let msg = mail_parser::MessageParser::default().parse(raw);
     let Some(m) = msg else {
         return json!({ "uid": uid, "error": "unparseable message" });
@@ -268,7 +270,19 @@ pub fn parse_message(raw: &[u8], uid: u32) -> Value {
         "subject": m.subject().unwrap_or(""),
         "date": m.date().map(|d| d.to_rfc3339()),
         "text": text,
-        "attachments": m.attachments().map(|a| json!({ "name": a.attachment_name().unwrap_or("attachment"), "size": a.len() })).collect::<Vec<_>>(),
+        "attachments": m.attachments().map(|a| {
+            let name = a.attachment_name().unwrap_or("attachment");
+            let mime = a.content_type().map(|c| match c.subtype() { Some(s) => format!("{}/{s}", c.ctype()), None => c.ctype().to_string() });
+            let bytes = a.contents();
+            if attachment_contents && bytes.len() <= crate::files::max_bytes() {
+                let mut f = crate::files::file_value(name, mime.as_deref(), bytes);
+                f["name"] = json!(name);
+                f
+            } else {
+                json!({ "name": name, "fileName": name, "mimeType": mime.unwrap_or_else(|| crate::files::mime_for(name, bytes)), "size": bytes.len(),
+                        "tooLarge": attachment_contents })
+            }
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -279,12 +293,23 @@ mod tests {
     #[test]
     fn parses_mail() {
         let raw = b"From: \"Lab\" <lab@hospital.org>\r\nTo: it@delta.org, ops@delta.org\r\nSubject: Results ready\r\nMessage-ID: <1@x>\r\nDate: Tue, 1 Dec 2026 10:00:00 -0600\r\n\r\nHello there\r\n";
-        let v = parse_message(raw, 7);
+        let v = parse_message(raw, 7, true);
         assert_eq!(v["from"], "lab@hospital.org");
         assert_eq!(v["fromName"], "Lab");
         assert_eq!(v["to"], json!(["it@delta.org", "ops@delta.org"]));
         assert_eq!(v["subject"], "Results ready");
         assert!(v["text"].as_str().unwrap().contains("Hello there"));
+    }
+
+    #[test]
+    fn attachments_carry_their_contents() {
+        let raw = b"From: lab@hospital.org\r\nSubject: Report\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n--XX\r\nContent-Type: application/pdf; name=\"lab.pdf\"\r\nContent-Disposition: attachment; filename=\"lab.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQgdGVzdA==\r\n--XX--\r\n";
+        let v = parse_message(raw, 1, true);
+        let a = &v["attachments"][0];
+        assert_eq!((a["fileName"].as_str(), a["mimeType"].as_str(), a["size"].as_u64()), (Some("lab.pdf"), Some("application/pdf"), Some(13)));
+        assert_eq!(crate::files::from_value(a).unwrap().bytes, b"%PDF-1.4 test");
+        let v = parse_message(raw, 1, false);
+        assert!(v["attachments"][0].get("data").is_none() && v["attachments"][0]["size"] == 13);
     }
 
     #[test]
