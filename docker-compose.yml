@@ -38,5 +38,23 @@ services:
   #   deploy:
   #     replicas: 2
 
+  # Optional: PostgreSQL storage, so workers can run on other hosts too. Uncomment,
+  # then set N8R_DATABASE_URL=postgresql://n8r:<password>@postgres:5432/n8r?sslmode=disable
+  # and N8R_ENCRYPTION_KEY in .env (same key on every n8r process).
+  # postgres:
+  #   image: postgres:16
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_USER: n8r
+  #     POSTGRES_DB: n8r
+  #     POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+  #   secrets: [pg_password]
+  #   volumes:
+  #     - n8r_pg:/var/lib/postgresql/data
+
 volumes:
   n8r_data:
+  # n8r_pg:
+# secrets:
+#   pg_password:
+#     file: ./pg_password.txt

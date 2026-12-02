@@ -18,6 +18,7 @@ mod models;
 mod nodes;
 mod outbound;
 mod postgres;
+mod store;
 mod scheduler;
 
 use std::collections::HashMap;
@@ -162,6 +163,25 @@ impl AppState {
     }
 }
 
+/// `n8r migrate-to-postgres`: copies the SQLite database in N8R_DATA_DIR into the
+/// (empty) PostgreSQL database in N8R_DATABASE_URL. The SQLite file is left as it is.
+fn migrate_to_postgres(config: &Config, url: Option<&str>) -> Result<()> {
+    let url = url.ok_or_else(|| anyhow!("set N8R_DATABASE_URL to the PostgreSQL database to copy into"))?;
+    let path = config.data_dir.join("n8r.sqlite");
+    if !path.exists() {
+        anyhow::bail!("{} doesn't exist (set N8R_DATA_DIR to the folder that has n8r.sqlite)", path.display());
+    }
+    let src = db::Db::open(&path)?;
+    let dst = db::Db::open_postgres(url.trim()).context("connecting to N8R_DATABASE_URL")?;
+    let counts = dst.import_from(&src)?;
+    println!("Copied {} into PostgreSQL:", path.display());
+    for (table, n) in counts {
+        println!("  {table:<18} {n}");
+    }
+    println!("Credentials and execution data stay encrypted with the key in {} — keep using that key (or N8R_ENCRYPTION_KEY) on every server.", config.data_dir.join("encryption.key").display());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -170,7 +190,18 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
     std::fs::create_dir_all(&config.data_dir).with_context(|| format!("creating {}", config.data_dir.display()))?;
-    let db = db::Db::open(&config.data_dir.join("n8r.sqlite"))?;
+    let db_url = std::env::var("N8R_DATABASE_URL").ok().filter(|u| !u.trim().is_empty());
+    if std::env::args().nth(1).as_deref() == Some("migrate-to-postgres") {
+        return migrate_to_postgres(&config, db_url.as_deref());
+    }
+    let db = match &db_url {
+        Some(url) => db::Db::open_postgres(url.trim()).context("connecting to N8R_DATABASE_URL")?,
+        None => db::Db::open(&config.data_dir.join("n8r.sqlite"))?,
+    };
+    tracing::info!("storage: {}", db.backend_name());
+    if db_url.is_some() && std::env::var("N8R_ENCRYPTION_KEY").map(|k| k.trim().is_empty()).unwrap_or(true) {
+        tracing::warn!("PostgreSQL storage without N8R_ENCRYPTION_KEY: every n8r process sharing this database needs the same key (copy {} or set N8R_ENCRYPTION_KEY)", config.data_dir.join("encryption.key").display());
+    }
     let state = Arc::new(AppState::build(config.clone(), db)?);
 
     let worker_id = format!("{}-{}", config.mode, &uuid::Uuid::new_v4().to_string()[..8]);

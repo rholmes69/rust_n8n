@@ -19,7 +19,7 @@ cron scheduler and a drag-and-drop browser editor.
 | Actions | HTTP Request, AI, FHIR, HL7 v2, PostgreSQL, SQL Database, SFTP, Microsoft Entra ID, Active Directory, Send Email, Microsoft Teams, Slack, Edit Fields (Set), If, Switch, Merge, Loop Over Items, Execute Workflow (sub-workflows), Code (sandboxed **Rhai** script), Wait, No-op |
 | ✨ AI Copilot | Chat panel in the editor that builds, changes, explains and debugs workflows — edits appear live on the canvas. Local (Ollama) or any OpenAI-compatible API (OpenRouter, Azure OpenAI, LM Studio) |
 | Expressions | n8n-style `{{ $json.field }}`, `{{ $node["Name"].json.x }}`, math/string expressions |
-| Storage | Embedded SQLite (WAL) — nothing else to install |
+| Storage | Embedded SQLite (WAL) — nothing else to install — or PostgreSQL (`N8R_DATABASE_URL`) for workers on several servers |
 | Security | Users & roles, Argon2id passwords, lockout, HttpOnly session cookies + CSRF header, **AES-256-GCM encrypted credentials and execution data**, append-only audit log, retention policy, security headers, localhost bind by default |
 
 ---
@@ -69,6 +69,8 @@ root filesystem, drops all capabilities and stores data in the `n8r_data` volume
 | `N8R_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` in Docker) |
 | `N8R_PORT` | `5678` | HTTP port |
 | `N8R_DATA_DIR` | `./data` | SQLite DB + generated key file |
+| `N8R_DATABASE_URL` | — | Store everything in PostgreSQL instead of SQLite, e.g. `postgresql://n8r:secret@db-host:5432/n8r` (`?sslmode=disable` for a local server without TLS; otherwise TLS with certificate checks). Percent-encode special characters in the password (`@` → `%40`, `:` → `%3A`, `/` → `%2F`, `#` → `%23`). |
+| `N8R_DATABASE_CA_FILE` | — | PEM file with your private CA, when the PostgreSQL server's certificate isn't from a public or Windows-trusted CA |
 | `N8R_ENCRYPTION_KEY` | *(generated)* | Base64 32-byte key for credentials & execution data |
 | `N8R_ADMIN_EMAIL` / `N8R_ADMIN_PASSWORD` | — | Create the first admin non-interactively |
 | `N8R_SESSION_HOURS` | `8` | Session lifetime |
@@ -224,7 +226,7 @@ directly.
 |---|---|
 | `main` *(default)* | Web UI/API, triggers **and** runs jobs — a single process, like before |
 | `web` | Web UI/API and triggers only; jobs are run by worker processes |
-| `worker` | Runs jobs only (no web server). Start as many as you like **on the same machine, sharing the same `N8R_DATA_DIR`** (SQLite) |
+| `worker` | Runs jobs only (no web server). With SQLite: start as many as you like **on the same machine, sharing the same `N8R_DATA_DIR`**. With PostgreSQL storage: on **any number of servers** |
 
 * **Wait** node: in production runs, waits over a minute are **saved** and the execution continues when due —
   even after a restart and on any worker (wait for hours or days, or *until* a time such as
@@ -235,6 +237,24 @@ directly.
   have had side effects). The Dashboard shows the queue and the worker processes; `/metrics` exposes
   `n8r_jobs_queued`, `n8r_jobs_waiting`, `n8r_workers`.
 * Queued payloads and paused execution state are encrypted at rest like execution data.
+
+#### PostgreSQL storage (several servers)
+
+Set `N8R_DATABASE_URL` and n8r keeps users, workflows, credentials, executions, the queue and the audit log
+in PostgreSQL (tables are created on first start). Give n8r **its own database** (`CREATE DATABASE n8r`),
+not one another application uses. Workers on different servers then share one queue: jobs are claimed with
+`FOR UPDATE SKIP LOCKED`, so each runs exactly once, and audit-log appends are serialised so the hash
+chain never forks. Run one `web` (or `main`) process — it also runs the triggers — and as many `worker`
+processes as you like. Every process must use the **same encryption key**: set `N8R_ENCRYPTION_KEY`
+everywhere, or copy `encryption.key` from the first server's data folder.
+
+Moving an existing SQLite install over (stop n8r first; the SQLite file is left untouched):
+
+```powershell
+$env:N8R_DATABASE_URL = "postgresql://n8r:secret@db-host:5432/n8r"
+.\n8r.exe migrate-to-postgres     # copies everything into the (empty) database
+.\n8r.exe                         # now runs on PostgreSQL
+```
 
 ### ✨ AI Copilot
 
@@ -403,7 +423,9 @@ src/
   outbound.rs   outbound allow-list / PHI host policy, syslog forwarding
   auth.rs       TOTP two-factor authentication and OpenID Connect single sign-on
   copilot.rs    AI Copilot: model loop (Ollama / OpenAI-compatible), workflow-editing tools, redaction
-  db.rs         SQLite schema & queries
+  db.rs         schema & queries (SQLite and PostgreSQL)
+  store.rs      storage backends: SQLite / PostgreSQL connections, transactions
+  postgres.rs   PostgreSQL node and Postgres Trigger
   crypto.rs     AES-GCM vault, Argon2 passwords, tokens
 web/            index.html, app.js, style.css (embedded into the binary)
 templates/      reviewed workflow templates (embedded)
@@ -423,7 +445,7 @@ The editor builds the parameter form from the description automatically.
 ## Roadmap
 
 Ideas for next steps: more integrations (Epic-specific APIs, DICOM, X12 EDI),
-SAML, API keys, PostgreSQL storage for multi-server workers.
+SAML, API keys.
 
 ## License
 

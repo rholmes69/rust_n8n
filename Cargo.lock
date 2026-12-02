@@ -2089,6 +2089,7 @@ dependencies = [
  "async-imap",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "cron",
  "futures",
@@ -2099,6 +2100,7 @@ dependencies = [
  "lettre",
  "mail-parser",
  "mysql_async",
+ "postgres",
  "qrcode",
  "rand 0.8.8",
  "regex",
@@ -2545,6 +2547,20 @@ name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "postgres"
+version = "0.19.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33ad20e0aa0b24f5a394eab4f78c781d248982b22b25cecc7e3aa46a681605bd"
+dependencies = [
+ "bytes",
+ "fallible-iterator 0.2.0",
+ "futures-util",
+ "log",
+ "tokio",
+ "tokio-postgres",
+]
 
 [[package]]
 name = "postgres-protocol"
