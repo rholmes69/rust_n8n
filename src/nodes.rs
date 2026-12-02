@@ -219,6 +219,42 @@ pub fn descriptions() -> &'static Vec<Value> {
                 ]
             }),
             json!({
+                "type": "postgres", "displayName": "PostgreSQL", "group": "action", "color": "#336791",
+                "description": "Reads and writes PostgreSQL rows without writing SQL: select, insert, update, upsert, delete — or run your own query.",
+                "inputs": 1, "outputs": ["main"],
+                "parameters": [
+                    {"name": "credentialId", "label": "PostgreSQL credential", "kind": "credential", "credentialType": "postgres", "default": ""},
+                    {"name": "operation", "label": "Operation", "kind": "options", "default": "select",
+                     "options": ["select","insert","update","upsert","delete","executeQuery"]},
+                    {"name": "schema", "label": "Schema", "kind": "string", "default": "public", "rerender": true, "showFor": {"operation": ["select","insert","update","upsert","delete"]}},
+                    {"name": "table", "label": "Table", "kind": "pgTable", "default": "", "showFor": {"operation": ["select","insert","update","upsert","delete"]}},
+                    {"name": "conditions", "label": "Rows to match", "kind": "conditions", "default": [], "showFor": {"operation": ["select","delete"]},
+                     "help": "Column, operator and value (values may use {{ }} expressions). Empty = every row. IN takes a list: a, b, c or a JSON array."},
+                    {"name": "combine", "label": "Combine conditions with", "kind": "options", "default": "AND", "options": ["AND","OR"], "showFor": {"operation": ["select","delete"]}},
+                    {"name": "sort", "label": "Sort by", "kind": "pgColumns", "default": "", "placeholder": "created_at DESC, id", "showFor": {"operation": ["select"]}},
+                    {"name": "limit", "label": "Limit (0 = up to 10,000)", "kind": "number", "default": 100, "showFor": {"operation": ["select"]}},
+                    {"name": "columnMode", "label": "Values to write", "kind": "options", "default": "auto", "options": ["auto","manual"], "showFor": {"operation": ["insert","update","upsert"]},
+                     "help": "auto: every field of the incoming item whose name matches a column. manual: choose columns and values below."},
+                    {"name": "columns", "label": "Columns", "kind": "fields", "columnHints": true, "default": [], "showFor": {"operation": ["insert","update","upsert"], "columnMode": ["manual"]},
+                     "help": "Name = column, value = text or {{ expression }}."},
+                    {"name": "matchColumns", "label": "Match on column(s)", "kind": "pgColumns", "default": "", "placeholder": "id", "showFor": {"operation": ["update","upsert"]},
+                     "help": "Identifies the row; empty = the primary key. Upsert needs a primary key or unique index on these columns."},
+                    {"name": "ignoreConflicts", "label": "Skip rows that already exist (ON CONFLICT DO NOTHING)", "kind": "boolean", "default": false, "showFor": {"operation": ["insert"]}},
+                    {"name": "allowAllRows", "label": "Allow changing all rows (no conditions)", "kind": "boolean", "default": false, "showFor": {"operation": ["delete"]}},
+                    {"name": "returnRows", "label": "Return the written rows", "kind": "boolean", "default": true, "showFor": {"operation": ["insert","update","upsert","delete"]}},
+                    {"name": "transaction", "label": "Transaction", "kind": "options", "default": "all", "options": ["all","none"], "showFor": {"operation": ["insert","update","upsert","delete","executeQuery"]},
+                     "help": "all: every item in one transaction — if one fails, nothing is written. none: each statement commits on its own."},
+                    {"name": "query", "label": "SQL", "kind": "code", "default": "SELECT * FROM patients WHERE mrn = $1", "showFor": {"operation": ["executeQuery"]},
+                     "help": "Use $1, $2… for values. The SQL text is used as written (no expressions inside it) so values can't inject SQL."},
+                    {"name": "params", "label": "Parameters ($1, $2…)", "kind": "fields", "default": [], "showFor": {"operation": ["executeQuery"]},
+                     "help": "Name is only a label; values may use expressions, e.g. {{ $json.mrn }}."},
+                    {"name": "returnsRows", "label": "Query returns rows", "kind": "boolean", "default": true, "showFor": {"operation": ["executeQuery"]},
+                     "help": "Off for INSERT/UPDATE/DELETE without RETURNING: outputs rowsAffected instead."},
+                    {"name": "mode", "label": "Run", "kind": "options", "default": "each", "options": ["each","once"], "showFor": {"operation": ["select","delete","executeQuery"]},
+                     "help": "each: once per incoming item. once: one run using the first item."}
+                ]
+            }),
+            json!({
                 "type": "sftp", "displayName": "SFTP", "group": "action", "color": "#2f4f4f",
                 "description": "Lists, downloads, uploads, moves or deletes files on an SFTP server.",
                 "inputs": 1, "outputs": ["main"],
@@ -501,6 +537,7 @@ pub async fn execute(ctx: &NodeCtx<'_>, mut inputs: Vec<Items>) -> Result<Vec<It
         "sendEmail" => exec_send_email(ctx, input).await.map(|i| vec![i]),
         "ai" => exec_ai(ctx, input).await.map(|i| vec![i]),
         "sql" => exec_sql(ctx, input).await.map(|i| vec![i]),
+        "postgres" => exec_postgres(ctx, input).await.map(|i| vec![i]),
         "sftp" => exec_sftp(ctx, input).await.map(|i| vec![i]),
         "teams" => exec_teams(ctx, input).await.map(|i| vec![i]),
         "slack" => exec_slack(ctx, input).await.map(|i| vec![i]),
@@ -842,6 +879,52 @@ async fn exec_sql(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
         out.extend(crate::data::run_sql(ctx.state, &t, &cred, &req, ctx.workflow.settings.contains_phi).await?);
     }
     Ok(out)
+}
+
+async fn exec_postgres(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {
+    use crate::postgres as pg;
+    let (_, cred) = credential_of(ctx, &["postgres"])?;
+    let operation = expr::value_to_string(&ctx.raw("operation"));
+    let mut items = each_item(input);
+    if matches!(operation.as_str(), "select" | "delete" | "executeQuery") && expr::value_to_string(&ctx.raw("mode")) == "once" {
+        items.truncate(1);
+    }
+    let first = items[0].clone();
+    let mut conditions = vec![];
+    let mut mappings = vec![];
+    let mut query_params = vec![];
+    let manual = expr::value_to_string(&ctx.raw("columnMode")) == "manual";
+    for (i, item) in items.iter().enumerate() {
+        match operation.as_str() {
+            "select" | "delete" => conditions.push(pg::parse_conditions(&ctx.param("conditions", item, i)?)),
+            "insert" | "update" | "upsert" => mappings.push(if manual { Some(pg::parse_mapping(&ctx.param("columns", item, i)?)) } else { None }),
+            "executeQuery" => query_params.push(match ctx.param("params", item, i)? {
+                Value::Array(a) => a.iter().map(|f| f["value"].clone()).collect(),
+                _ => vec![],
+            }),
+            _ => {}
+        }
+    }
+    let req = pg::Request {
+        schema: ctx.param_str("schema", &first, 0)?,
+        table: ctx.param_str("table", &first, 0)?,
+        conditions,
+        any: expr::value_to_string(&ctx.raw("combine")).eq_ignore_ascii_case("or"),
+        order: ctx.param_str("sort", &first, 0)?,
+        limit: ctx.param_f64("limit", &first, 0).unwrap_or(100.0).max(0.0) as usize,
+        mappings,
+        items,
+        match_columns: pg::split_list(&ctx.param_str("matchColumns", &first, 0)?),
+        returning: ctx.param_bool("returnRows"),
+        ignore_conflicts: ctx.param_bool("ignoreConflicts"),
+        allow_all_rows: ctx.param_bool("allowAllRows"),
+        single_transaction: expr::value_to_string(&ctx.raw("transaction")) != "none",
+        query: expr::value_to_string(&ctx.raw("query")),
+        query_params,
+        query_returns_rows: ctx.param_bool("returnsRows"),
+        operation,
+    };
+    pg::run(ctx.state, &cred, ctx.workflow.settings.contains_phi, req).await
 }
 
 async fn exec_sftp(ctx: &NodeCtx<'_>, input: Items) -> Result<Items> {

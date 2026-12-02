@@ -157,6 +157,7 @@ pub fn router(state: S) -> Router {
         .route("/workflows/{id}/run", post(run_workflow))
         .route("/workflows/{id}/shares", get(get_wf_shares).put(put_wf_shares))
         .route("/credentials/{id}/shares", get(get_cred_shares).put(put_cred_shares))
+        .route("/credentials/{id}/postgres/schema", get(postgres_schema))
         .route("/users/directory", get(user_directory))
         .route("/outbound", get(get_outbound).put(put_outbound))
         .route("/audit/verify", get(verify_audit))
@@ -1331,6 +1332,22 @@ async fn list_credentials(State(st): State<S>, auth: AuthUser) -> R<Json<Value>>
         }
     }
     Ok(Json(json!(out)))
+}
+
+/// Tables and columns behind a PostgreSQL credential, for the node editor's pickers.
+/// Names only — never row data.
+async fn postgres_schema(State(st): State<S>, auth: AuthUser, Path(id): Path<String>) -> R<Json<Value>> {
+    if cred_role(&st, &auth, &id)?.is_none() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "you don't have access to this credential".into()));
+    }
+    let (ctype, cred) = st.load_credential(&id)?;
+    if ctype != "postgres" {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "not a PostgreSQL credential".into()));
+    }
+    // PHI = false: only metadata leaves the database here, but the host still has to be allowed.
+    let client = crate::postgres::connect(&st, &cred, false).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let schema = crate::postgres::describe_schema(&client).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok(Json(schema))
 }
 
 async fn create_credential(State(st): State<S>, auth: AuthUser, Json(c): Json<CredReq>) -> R<Json<Value>> {

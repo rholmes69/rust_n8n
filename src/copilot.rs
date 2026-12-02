@@ -943,7 +943,11 @@ Rules:\n\
   emailTrigger (imap credential) starts a workflow per new email ({{{{ $json.subject }}}}, from, text). Never put PHI in \
   Teams/Slack messages unless the workflow is tagged PHI and the host is approved for it.\n\
 - Data: sql (postgres/mysql/mssql credential; operation select|execute; query with placeholders $1 / ? / @P1 and \
-  values in the `params` list — never build SQL text from expressions), sftp (operation list|download|upload|rename|\
+  values in the `params` list — never build SQL text from expressions). For PostgreSQL prefer the postgres node: \
+  operation select|insert|update|upsert|delete|executeQuery, schema (default public), table, conditions list \
+  [{{column, op (= != < <= > >= LIKE ILIKE IN \"NOT IN\" \"IS NULL\" \"IS NOT NULL\"), value}}], combine AND|OR, sort \
+  \"col DESC\", limit; writes use columnMode auto (item fields matching columns) or manual (columns list name→value), \
+  matchColumns (empty = primary key) for update/upsert, returnRows, transaction all|none. sftp (operation list|download|upload|rename|\
   delete|mkdir, path, pattern like *.csv). To process new files on a schedule: schedule → sftp list → loop → sftp \
   download → … → sftp rename into a done/ folder.\n\
 - AI node (type ai): operation summarize|classify (categories \"A, B, C\")|extract (fields list name→description)|prompt \

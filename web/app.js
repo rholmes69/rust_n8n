@@ -476,6 +476,46 @@ function bindCanvas() {
   };
 }
 
+// ---------------------------------------------------- PostgreSQL pickers (tables/columns from the credential)
+const PG = { cache: {} };
+function pgSchema(credId) {
+  if (!credId) return Promise.resolve(null);
+  if (!PG.cache[credId]) PG.cache[credId] = api('GET', `/credentials/${credId}/postgres/schema`).catch((e) => { delete PG.cache[credId]; return { error: e.message }; });
+  return PG.cache[credId];
+}
+function pgParam(node, name) {
+  const v = node.parameters[name];
+  return v !== undefined ? v : ((nodeDesc(node).parameters || []).find((p) => p.name === name) || {}).default;
+}
+function pgTableOf(schema, node) {
+  if (!schema || !schema.tables) return null;
+  const sch = String(pgParam(node, 'schema') || 'public'), t = String(pgParam(node, 'table') || '');
+  return schema.tables.find((x) => x.schema === sch && x.name === t) || schema.tables.find((x) => x.schema === sch && x.name.toLowerCase() === t.toLowerCase());
+}
+let pgListSeq = 0;
+// fills a <datalist> with table or column names once the schema loads
+function pgDatalist(node, what) {
+  const id = 'pgl' + (++pgListSeq);
+  const dl = h('datalist', { id });
+  const status = h('div', { class: 'help' });
+  pgSchema(pgParam(node, 'credentialId')).then((sc) => {
+    if (!sc) { status.textContent = 'Choose a credential to list ' + what + '.'; return; }
+    if (sc.error) { status.textContent = 'Could not load ' + what + ': ' + sc.error; return; }
+    let names = [];
+    if (what === 'tables') {
+      const sch = String(pgParam(node, 'schema') || 'public');
+      names = sc.tables.filter((t) => t.schema === sch).map((t) => t.name);
+      if (!names.length) status.textContent = `No tables in schema "${sch}".`;
+    } else {
+      const t = pgTableOf(sc, node);
+      names = t ? t.columns.map((c) => c.name + (c.primaryKey ? '' : '')) : [];
+      if (t) status.textContent = 'Columns: ' + t.columns.map((c) => `${c.name} (${c.type}${c.primaryKey ? ', key' : ''})`).join(', ');
+    }
+    dl.replaceChildren(...names.map((n) => h('option', { value: n })));
+  });
+  return { id, dl, status };
+}
+
 // ---------------------------------------------------- side panel (node parameters + output)
 function paramInput(node, p) {
   const cur = node.parameters[p.name] !== undefined ? node.parameters[p.name] : p.default;
@@ -507,17 +547,43 @@ function paramInput(node, p) {
     }
     case 'credential': {
       const opts = S.creds.filter((c) => (!p.credentialType || c.type === p.credentialType) && (!p.credentialTypes || p.credentialTypes.includes(c.type)));
-      return h('select', { onchange: (e) => set(e.target.value) },
+      return h('select', { onchange: (e) => { set(e.target.value); renderSide(); } },
         h('option', { value: '' }, '— none —'),
         opts.map((c) => h('option', { value: c.id, selected: c.id === cur ? 'selected' : null }, `${c.name} (${c.type})`)));
+    }
+    case 'pgTable': {
+      const l = pgDatalist(node, 'tables');
+      return h('div', {}, h('input', { value: cur ?? '', list: l.id, placeholder: 'patients', oninput: (e) => set(e.target.value), onchange: () => renderSide() }), l.dl, l.status);
+    }
+    case 'pgColumns': {
+      const l = pgDatalist(node, 'columns');
+      return h('div', {}, h('input', { value: cur ?? '', list: l.id, placeholder: p.placeholder || '', oninput: (e) => set(e.target.value) }), l.dl, l.status);
+    }
+    case 'conditions': {
+      const ops = ['=', '!=', '<', '<=', '>', '>=', 'LIKE', 'ILIKE', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL'];
+      const rows = Array.isArray(cur) ? cur.map((x) => ({ ...x })) : [];
+      const l = pgDatalist(node, 'columns');
+      const box = h('div', {});
+      const draw = () => {
+        box.replaceChildren(l.dl,
+          ...rows.map((r, i) => h('div', { class: 'field-row cond-row' },
+            h('input', { placeholder: 'column', list: l.id, value: r.column || '', oninput: (e) => { r.column = e.target.value; set(rows); } }),
+            h('select', { onchange: (e) => { r.op = e.target.value; set(rows); draw(); } }, ops.map((o) => h('option', { value: o, selected: o === (r.op || '=') ? 'selected' : null }, o))),
+            /NULL/.test(r.op || '') ? h('span', {}) : h('input', { placeholder: 'value or {{ expression }}', value: r.value ?? '', oninput: (e) => { r.value = e.target.value; set(rows); } }),
+            h('button', { class: 'small', onclick: () => { rows.splice(i, 1); set(rows); draw(); } }, '✕'))),
+          h('button', { class: 'small', onclick: () => { rows.push({ column: '', op: '=', value: '' }); set(rows); draw(); } }, '+ Add condition'));
+      };
+      draw();
+      return box;
     }
     case 'fields': {
       const rows = Array.isArray(cur) ? cur.map((x) => ({ ...x })) : [];
       const box = h('div', {});
+      const l = p.columnHints ? pgDatalist(node, 'columns') : null;
       const draw = () => {
-        box.replaceChildren(
+        box.replaceChildren(l ? l.dl : '',
           ...rows.map((r, i) => h('div', { class: 'field-row' },
-            h('input', { placeholder: 'name', value: r.name || '', oninput: (e) => { r.name = e.target.value; set(rows); } }),
+            h('input', { placeholder: l ? 'column' : 'name', list: l ? l.id : null, value: r.name || '', oninput: (e) => { r.name = e.target.value; set(rows); } }),
             h('input', { placeholder: 'value or {{ expression }}', value: r.value ?? '', oninput: (e) => { r.value = e.target.value; set(rows); } }),
             h('button', { class: 'small', onclick: () => { rows.splice(i, 1); set(rows); draw(); } }, '✕'))),
           h('button', { class: 'small', onclick: () => { rows.push({ name: '', value: '' }); set(rows); draw(); } }, '+ Add'));
@@ -526,7 +592,7 @@ function paramInput(node, p) {
       return box;
     }
     default:
-      return h('input', { value: cur ?? '', placeholder: p.placeholder || '', oninput: (e) => set(e.target.value) });
+      return h('input', { value: cur ?? '', placeholder: p.placeholder || '', oninput: (e) => set(e.target.value), onchange: p.rerender ? () => renderSide() : null });
   }
 }
 
@@ -663,6 +729,7 @@ function renderNodeSide() {
     parts.push(h('label', {}, 'Webhook URL (when workflow is active)'), h('div', { class: 'webhook-url' }, `${location.origin}/webhook/${path || '<path>'}`));
   }
   for (const p of d.parameters) {
+    if (p.showFor && !Object.entries(p.showFor).every(([k, vals]) => vals.includes(String(pgParam(node, k))))) continue;
     if (p.kind === 'boolean') parts.push(h('div', { style: { marginTop: '10px' } }, paramInput(node, p)));
     else parts.push(h('label', {}, p.label), paramInput(node, p));
     if (p.help) parts.push(h('div', { class: 'help' }, p.help));

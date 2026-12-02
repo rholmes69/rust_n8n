@@ -17,6 +17,7 @@ mod metrics;
 mod models;
 mod nodes;
 mod outbound;
+mod postgres;
 mod scheduler;
 
 use std::collections::HashMap;

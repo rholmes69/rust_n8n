@@ -69,7 +69,13 @@ pub async fn run_sql(state: &AppState, cred_type: &str, cred: &Value, req: &SqlR
 // --- PostgreSQL
 
 async fn pg(cred: &Value, req: &SqlRequest) -> Result<Vec<Value>> {
-    use tokio_postgres::types::{ToSql, Type};
+    let client = pg_client(cred).await?;
+    pg_exec(&client, &req.sql, &req.params, req.select, req.max_rows).await
+}
+
+/// Opens a PostgreSQL connection from a `postgres` credential (TLS unless `tls` is "off").
+/// Callers check the outbound policy first.
+pub async fn pg_client(cred: &Value) -> Result<tokio_postgres::Client> {
     let mut cfg = tokio_postgres::Config::new();
     cfg.host(&s(cred, "host"))
         .port(port(cred, 5432))
@@ -78,41 +84,57 @@ async fn pg(cred: &Value, req: &SqlRequest) -> Result<Vec<Value>> {
         .password(s(cred, "password"))
         .connect_timeout(CONNECT_TIMEOUT)
         .application_name("n8r");
-    let client = if s(cred, "tls") == "off" {
+    if s(cred, "tls") == "off" {
         let (c, conn) = cfg.connect(tokio_postgres::NoTls).await.map_err(|e| anyhow!("PostgreSQL: {e}"))?;
         tokio::spawn(conn);
-        c
+        Ok(c)
     } else {
         cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
         let tls = tokio_postgres_rustls::MakeRustlsConnect::new((*crate::messaging::tls_config()?).clone());
         let (c, conn) = cfg.connect(tls).await.map_err(|e| anyhow!("PostgreSQL: {e}"))?;
         tokio::spawn(conn);
-        c
-    };
-    let stmt = client.prepare(&req.sql).await.map_err(|e| anyhow!("PostgreSQL: {e}"))?;
-    if stmt.params().len() != req.params.len() {
-        bail!("the query has {} parameter(s) ($1…) but {} value(s) were given", stmt.params().len(), req.params.len());
+        Ok(c)
+    }
+}
+
+/// Runs one parameterised statement on an open connection. Values are converted
+/// to the types PostgreSQL expects for each `$n`.
+pub async fn pg_exec(client: &tokio_postgres::Client, sql: &str, params: &[Value], select: bool, max_rows: usize) -> Result<Vec<Value>> {
+    use tokio_postgres::types::ToSql;
+    let stmt = client.prepare(sql).await.map_err(|e| anyhow!("PostgreSQL: {}", pg_err(&e)))?;
+    if stmt.params().len() != params.len() {
+        bail!("the query has {} parameter(s) ($1…) but {} value(s) were given", stmt.params().len(), params.len());
     }
     let mut boxed: Vec<Box<dyn ToSql + Sync + Send>> = vec![];
-    for (v, ty) in req.params.iter().zip(stmt.params()) {
-        boxed.push(pg_param(v, ty)?);
+    for (i, (v, ty)) in params.iter().zip(stmt.params()).enumerate() {
+        boxed.push(pg_param(v, ty).with_context(|| format!("parameter ${}", i + 1))?);
     }
     let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-    if !req.select {
-        let n = client.execute(&stmt, &refs).await.map_err(|e| anyhow!("PostgreSQL: {e}"))?;
+    if !select {
+        let n = client.execute(&stmt, &refs).await.map_err(|e| anyhow!("PostgreSQL: {}", pg_err(&e)))?;
         return Ok(vec![json!({ "rowsAffected": n })]);
     }
-    let rows = client.query(&stmt, &refs).await.map_err(|e| anyhow!("PostgreSQL: {e}"))?;
-    let mut out = vec![];
-    for row in rows.iter().take(req.max_rows) {
-        let mut m = Map::new();
-        for (i, col) in row.columns().iter().enumerate() {
-            m.insert(col.name().to_string(), pg_value(row, i, col.type_()));
-        }
-        out.push(Value::Object(m));
+    let rows = client.query(&stmt, &refs).await.map_err(|e| anyhow!("PostgreSQL: {}", pg_err(&e)))?;
+    Ok(rows.iter().take(max_rows).map(pg_row).collect())
+}
+
+/// The server's message (and detail) rather than tokio-postgres' generic "db error".
+pub fn pg_err(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) => match d.detail() {
+            Some(det) => format!("{} ({det})", d.message()),
+            None => d.message().to_string(),
+        },
+        None => e.to_string(),
     }
-    let _ = Type::BOOL; // keep the import meaningful for readers
-    Ok(out)
+}
+
+pub fn pg_row(row: &tokio_postgres::Row) -> Value {
+    let mut m = Map::new();
+    for (i, col) in row.columns().iter().enumerate() {
+        m.insert(col.name().to_string(), pg_value(row, i, col.type_()));
+    }
+    Value::Object(m)
 }
 
 fn pg_param(v: &Value, ty: &tokio_postgres::types::Type) -> Result<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> {
